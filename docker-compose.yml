@@ -1,0 +1,18 @@
+services:
+  wellsipp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-debian:bookworm-slim}
+    network_mode: host
+    environment:
+      PORT: "17080"
+      DATA_DIR: /data/scenarios
+      PUBLIC_DIR: /app/public
+      SIPP_BIN: sipp
+    volumes:
+      - wellsipp-scenarios:/data/scenarios
+
+volumes:
+  wellsipp-scenarios:
