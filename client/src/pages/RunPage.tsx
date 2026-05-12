@@ -239,8 +239,8 @@ export default function RunPage() {
       }
     >
       <Typography.Paragraph type="secondary">
-        UAC 模式会向对端发起呼叫；UAS 模式在本地监听（具体端口由 XML 场景决定）。日志通过 WebSocket
-        实时推送。
+        UAC 模式会向对端发起呼叫；UAS 模式在本地监听。运行 SIPp 时工作目录为场景目录，XML 内请用{" "}
+        <Typography.Text code>./xxx.wav</Typography.Text> 等形式引用同级媒体文件。日志通过 WebSocket 实时推送。
       </Typography.Paragraph>
 
       <Form

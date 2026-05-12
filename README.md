@@ -4,12 +4,13 @@
 
 ## 功能说明
 
-1. **脚本管理**（`/scenarios`）：新建、编辑、删除、按名称查询 SIPp XML 场景；编辑弹窗使用 CodeMirror，支持 XML 语法高亮。
+1. **脚本管理**（`/scenarios`）：新建、编辑、删除、按名称查询 SIPp 场景；主 XML 固定保存为 `scenario.xml`；可在同一场景目录下上传多个 `.wav` / `.pcap` / `.pcapng`；编辑弹窗使用 CodeMirror，支持 XML 语法高亮。
 2. **运行脚本**（`/run`）：
    - **UAC**：填写对端地址、总呼叫次数（`-m`）、每 `X` 秒发起 `Y` 次（映射为平均速率 `-r ≈ Y/X` calls/s）、最大并发（`-l`），向目标发起呼叫。
-   - **UAS**：仅选择脚本并启动（`sipp -sf <场景.xml>`），监听行为由 XML 与本地端口决定。
+   - **UAS**：选择脚本并启动；工作目录为场景目录，`sipp` 使用 `-sf scenario.xml`。
    - 两种模式都可选 CSV 参数文件，启动时自动附加 `-inf <csv>`。
    - 两种模式都可选本地 SIP 端口，填写后会附加 `-p <port>`（例如 `-p 8888`）。
+   - 启动时子进程 **cwd** 为该场景目录，XML 中请用 `./文件名` 引用同目录下的 `.wav` / `.pcap`（如 `play_pcap_audio`、`rtp_stream`）。
 3. **实时输出**：后端将 SIPp 的 stdout/stderr 按行通过 WebSocket 推送；进程结束时推送退出码。
 4. **单实例**：同一时间只允许一个 SIPp 进程，避免端口与网卡争用。
 
@@ -17,7 +18,11 @@
 
 - 前端：`client/` — React + TypeScript + Vite + Ant Design。
 - 后端：`server/` — Node.js + Express + `ws`，托管构建后的静态页面，REST 管理场景，WebSocket 推送日志。
-- 场景存储：默认目录 `DATA_DIR`（容器内 `/data/scenarios`），每个场景为一对文件：`{uuid}.xml` 与 `{uuid}.meta.json`。
+- 场景存储：默认目录 `DATA_DIR`（容器内 `/data/scenarios`）。每个场景为子目录 `DATA_DIR/<uuid>/`，包含：
+  - `scenario.xml`：主场景文件（页面里编辑的内容会保存为此文件名）
+  - `meta.json`：名称与时间戳元数据
+  - 任意多个媒体文件：`*.wav`、`*.pcap`、`*.pcapng`（通过脚本管理页上传）
+  - 旧版扁平文件 `{uuid}.xml` + `{uuid}.meta.json` 会在首次访问时**自动迁移**到上述目录结构
 - CSV 存储：默认目录 `CSV_DIR`（默认 `DATA_DIR/csv`），每个 CSV 为 `{uuid}.csv` 与 `{uuid}.csv.meta.json`。
 
 ## UAC 参数与 SIPp 命令行对应关系
@@ -40,6 +45,16 @@
 3. 点击启动后，可在实时日志第一行命令里看到 `-inf /.../xxx.csv`。
 
 建议 CSV 文件大小不超过 5MB（可用 `CSV_MAX_BYTES` 环境变量调整）。
+
+## 场景内媒体文件（wav / pcap）
+
+1. 在脚本管理页创建或打开场景，保存后可在弹窗下半部分上传多个媒体文件。
+2. 在 XML 中使用相对路径引用，例如 `./audio.wav`、`./rtp.pcap`（与 `scenario.xml` 同级）。
+3. 运行 SIPp 时进程工作目录为该场景目录，`-sf scenario.xml`，便于 `play_pcap_audio`、`rtp_stream` 等按相对路径加载。
+
+若 SIPp 报错 `Missing mandatory payload_name parameter in rtp_stream action`，说明场景里 `rtp_stream` 使用了逗号分隔参数但缺少第四项。请改为四段形式：`文件名,循环次数,负载类型,负载格式名`，例如 `./audio.wav,-1,8,PCMA/8000`（8=PCMA，0=PCMU，9=G722，18=G729；格式名需与 SDP 一致，如 `PCMU/8000`、`G722/8000`、`iLBC/8000`）。
+
+媒体单文件大小默认上限约 100MB（可用 `MEDIA_MAX_BYTES` 调整）。文件名仅允许字母、数字、`_`、`.`、`-`。
 
 ## 本地开发
 
@@ -114,6 +129,7 @@ RUN apk add --no-cache nodejs npm curl
 | `DATA_DIR` | 场景 XML 存储目录 | `./data/scenarios`（代码默认）；镜像内 `/data/scenarios` |
 | `CSV_DIR` | CSV 存储目录 | `DATA_DIR/csv` |
 | `CSV_MAX_BYTES` | CSV 上传大小上限（字节） | `5242880`（5MB） |
+| `MEDIA_MAX_BYTES` | 场景内 wav/pcap 单文件上传上限（字节） | `104857600`（100MB） |
 | `PUBLIC_DIR` | 前端静态资源目录 | `server/public`（相对构建产物） |
 | `SIPP_BIN` | SIPp 可执行文件 | `sipp` |
 

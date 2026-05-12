@@ -95,6 +95,36 @@ export function csvDownloadUrl(id: string): string {
   return `${API_BASE}/api/csvs/${encodeURIComponent(id)}/download`;
 }
 
+export type ScenarioMediaFile = {
+  name: string;
+  size: number;
+  updatedAt: string;
+};
+
+export async function fetchScenarioMedia(id: string): Promise<ScenarioMediaFile[]> {
+  const res = await fetch(`${API_BASE}/api/scenarios/${encodeURIComponent(id)}/media`);
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+export async function uploadScenarioMedia(id: string, file: File): Promise<void> {
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await fetch(`${API_BASE}/api/scenarios/${encodeURIComponent(id)}/media`, {
+    method: "POST",
+    body: fd,
+  });
+  if (!res.ok) throw new Error(await res.text());
+}
+
+export async function deleteScenarioMedia(id: string, filename: string): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/api/scenarios/${encodeURIComponent(id)}/media/${encodeURIComponent(filename)}`,
+    { method: "DELETE" },
+  );
+  if (!res.ok) throw new Error(await res.text());
+}
+
 export type RunMode = "uac" | "uas";
 
 export type StartRunBody = {

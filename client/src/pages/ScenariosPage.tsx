@@ -23,11 +23,15 @@ import {
   csvDownloadUrl,
   deleteCsv,
   deleteScenario,
+  deleteScenarioMedia,
   fetchCsvs,
+  fetchScenarioMedia,
   fetchScenarios,
   getScenario,
   type CsvMeta,
+  type ScenarioMediaFile,
   uploadCsv,
+  uploadScenarioMedia,
   updateScenario,
   type ScenarioMeta,
 } from "../api";
@@ -56,6 +60,8 @@ export default function ScenariosPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editorValue, setEditorValue] = useState("");
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaRows, setMediaRows] = useState<ScenarioMediaFile[]>([]);
   const [form] = Form.useForm<{ name: string; content: string }>();
 
   const load = useCallback(async () => {
@@ -90,8 +96,22 @@ export default function ScenariosPage() {
     void loadCsvs();
   }, [loadCsvs]);
 
+  const loadMedia = useCallback(async (scenarioId: string) => {
+    setMediaLoading(true);
+    try {
+      const list = await fetchScenarioMedia(scenarioId);
+      setMediaRows(list);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : "媒体列表加载失败");
+      setMediaRows([]);
+    } finally {
+      setMediaLoading(false);
+    }
+  }, []);
+
   const openCreate = () => {
     setEditingId(null);
+    setMediaRows([]);
     const initial = "<scenario name=\"new-scenario\">\n\n</scenario>\n";
     setEditorValue(initial);
     form.setFieldsValue({ name: "", content: initial });
@@ -100,12 +120,14 @@ export default function ScenariosPage() {
 
   const openEdit = async (record: ScenarioMeta) => {
     setEditingId(record.id);
+    setMediaRows([]);
     form.setFieldsValue({ name: record.name, content: "" });
     setModalOpen(true);
     try {
       const detail = await getScenario(record.id);
       setEditorValue(detail.content);
       form.setFieldsValue({ name: detail.name, content: detail.content });
+      await loadMedia(record.id);
     } catch (e) {
       message.error(e instanceof Error ? e.message : "加载详情失败");
       setModalOpen(false);
@@ -123,12 +145,15 @@ export default function ScenariosPage() {
       if (editingId) {
         await updateScenario(editingId, v);
         message.success("已保存");
+        setModalOpen(false);
+        void load();
       } else {
-        await createScenario(v);
-        message.success("已创建");
+        const created = await createScenario(v);
+        setEditingId(created.id);
+        message.success("已创建，可继续上传 .wav / .pcap 等文件（与 scenario.xml 同目录）");
+        void load();
+        await loadMedia(created.id);
       }
-      setModalOpen(false);
-      void load();
     } catch (e) {
       if (e instanceof Error) message.error(e.message);
     }
@@ -176,6 +201,67 @@ export default function ScenariosPage() {
     ],
     [load],
   );
+
+  const mediaColumns: ColumnsType<ScenarioMediaFile> = useMemo(
+    () => [
+      { title: "文件名", dataIndex: "name", key: "name" },
+      {
+        title: "大小",
+        dataIndex: "size",
+        key: "size",
+        width: 110,
+        render: (size: number) => `${(size / 1024).toFixed(1)} KB`,
+      },
+      {
+        title: "操作",
+        key: "actions",
+        width: 100,
+        render: (_, record) =>
+          editingId ? (
+            <Popconfirm
+              title="确定删除该文件？"
+              okText="删除"
+              cancelText="取消"
+              onConfirm={async () => {
+                try {
+                  await deleteScenarioMedia(editingId, record.name);
+                  message.success("已删除");
+                  void loadMedia(editingId);
+                } catch (e) {
+                  message.error(e instanceof Error ? e.message : "删除失败");
+                }
+              }}
+            >
+              <Button type="link" danger size="small">
+                删除
+              </Button>
+            </Popconfirm>
+          ) : null,
+      },
+    ],
+    [editingId, loadMedia],
+  );
+
+  const mediaUploadProps: UploadProps = {
+    accept: ".wav,.pcap,.pcapng,audio/wav,application/vnd.tcpdump.pcap",
+    showUploadList: false,
+    multiple: true,
+    disabled: !editingId,
+    customRequest: async (opts) => {
+      if (!editingId) return;
+      try {
+        const file = opts.file as File;
+        await uploadScenarioMedia(editingId, file);
+        opts.onSuccess?.({}, new XMLHttpRequest());
+        message.success(`已上传 ${file.name}`);
+        void loadMedia(editingId);
+      } catch (e) {
+        const err = e instanceof Error ? e : new Error("上传失败");
+        opts.onError?.(err);
+        message.error(err.message);
+      }
+    },
+  };
 
   const csvColumns: ColumnsType<CsvMeta> = useMemo(
     () => [
@@ -274,7 +360,10 @@ export default function ScenariosPage() {
         }
       >
         <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-          在此维护 SIPp 使用的 XML 场景文件。运行页将从此处选择脚本。
+          每个场景为独立目录：主文件固定为 <Typography.Text code>scenario.xml</Typography.Text>
+          ，可与多个 <Typography.Text code>.wav</Typography.Text> / <Typography.Text code>.pcap</Typography.Text>{" "}
+          放在同一目录。运行 SIPp 时工作目录为该目录，XML 中请使用{" "}
+          <Typography.Text code>./文件名</Typography.Text> 引用。
         </Typography.Paragraph>
         <Table<ScenarioMeta>
           rowKey="id"
@@ -324,7 +413,7 @@ export default function ScenariosPage() {
         title={editingId ? "编辑脚本" : "新建脚本"}
         open={modalOpen}
         onCancel={() => setModalOpen(false)}
-        width={900}
+        width={920}
         okText="保存"
         cancelText="取消"
         onOk={() => void submitModal()}
@@ -340,7 +429,7 @@ export default function ScenariosPage() {
           </Form.Item>
           <Form.Item
             name="content"
-            label="XML 内容"
+            label="XML 内容（保存后为 scenario.xml）"
             rules={[{ required: true, message: "请输入 XML" }]}
             hidden
           >
@@ -362,6 +451,44 @@ export default function ScenariosPage() {
             }}
           />
         </Form>
+
+        <Typography.Title level={5} style={{ marginTop: 16 }}>
+          音视频 / PCAP（与 scenario.xml 同级）
+        </Typography.Title>
+        {editingId ? (
+          <>
+            <Space style={{ marginBottom: 8 }}>
+              <Upload {...mediaUploadProps}>
+                <Button icon={<UploadOutlined />}>上传 .wav / .pcap / .pcapng</Button>
+              </Upload>
+              <Button
+                size="small"
+                onClick={() => void loadMedia(editingId)}
+                loading={mediaLoading}
+              >
+                刷新媒体列表
+              </Button>
+            </Space>
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+              单文件大小受服务端 <Typography.Text code>MEDIA_MAX_BYTES</Typography.Text> 限制（默认约
+              100MB）。
+            </Typography.Paragraph>
+            <Table<ScenarioMediaFile>
+              rowKey="name"
+              size="small"
+              loading={mediaLoading}
+              columns={mediaColumns}
+              dataSource={mediaRows}
+              pagination={false}
+            />
+          </>
+        ) : (
+          <Typography.Paragraph type="secondary">
+            请先点击「保存」创建脚本；创建成功后可上传多个媒体文件。XML 内请使用相对路径，例如{" "}
+            <Typography.Text code>./prompt.wav</Typography.Text>、<Typography.Text code>./stream.pcap</Typography.Text>
+            。
+          </Typography.Paragraph>
+        )}
       </Modal>
     </Space>
   );

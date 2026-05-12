@@ -19,6 +19,12 @@ const SIPP_BIN = process.env.SIPP_BIN || "sipp";
 const PUBLIC_DIR =
   process.env.PUBLIC_DIR || path.join(__dirname, "..", "public");
 const CSV_MAX_BYTES = Number(process.env.CSV_MAX_BYTES || 5 * 1024 * 1024);
+const MEDIA_MAX_BYTES = Number(
+  process.env.MEDIA_MAX_BYTES || 100 * 1024 * 1024,
+);
+
+const SCENARIO_XML = "scenario.xml";
+const SCENARIO_META = "meta.json";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -32,12 +38,90 @@ const runs = new Map();
 
 let activeRunId = null;
 
-function metaPath(id) {
+function scenarioDir(id) {
+  return path.join(DATA_DIR, id);
+}
+
+function scenarioMetaPath(id) {
+  return path.join(scenarioDir(id), SCENARIO_META);
+}
+
+function scenarioXmlPath(id) {
+  return path.join(scenarioDir(id), SCENARIO_XML);
+}
+
+/** 旧版扁平存储（自动迁移到目录布局） */
+function legacyMetaPath(id) {
   return path.join(DATA_DIR, `${id}.meta.json`);
 }
 
-function xmlPath(id) {
+function legacyXmlPath(id) {
   return path.join(DATA_DIR, `${id}.xml`);
+}
+
+const MEDIA_EXT_RE = /\.(wav|pcap|pcapng)$/i;
+
+function isSafeMediaFilename(name) {
+  const base = path.basename(String(name || ""));
+  if (!base || base !== String(name) || base.includes("..")) return false;
+  if (base === SCENARIO_XML || base === SCENARIO_META) return false;
+  if (!MEDIA_EXT_RE.test(base)) return false;
+  return /^[a-zA-Z0-9_.-]+$/.test(base);
+}
+
+/**
+ * 若仍为旧版 {id}.xml / {id}.meta.json，则迁移到 DATA_DIR/{id}/scenario.xml + meta.json
+ */
+async function migrateLegacyScenarioIfNeeded(id) {
+  const dir = scenarioDir(id);
+  const newMeta = scenarioMetaPath(id);
+  const newXml = scenarioXmlPath(id);
+  const oldM = legacyMetaPath(id);
+  const oldX = legacyXmlPath(id);
+  try {
+    await fs.access(newMeta);
+    return;
+  } catch {
+    /* continue */
+  }
+  let hasMeta = false;
+  let hasXml = false;
+  try {
+    await fs.access(oldM);
+    hasMeta = true;
+  } catch {
+    /* ignore */
+  }
+  try {
+    await fs.access(oldX);
+    hasXml = true;
+  } catch {
+    /* ignore */
+  }
+  if (!hasMeta && !hasXml) return;
+  await fs.mkdir(dir, { recursive: true });
+  if (hasXml) {
+    try {
+      await fs.rename(oldX, newXml);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (hasMeta) {
+    try {
+      await fs.rename(oldM, newMeta);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** 返回场景主 XML 的绝对路径（迁移后保证在子目录内） */
+async function resolveScenarioXmlAbs(id) {
+  await migrateLegacyScenarioIfNeeded(id);
+  const p = scenarioXmlPath(id);
+  await fs.access(p);
+  return path.resolve(p);
 }
 
 function csvMetaPath(id) {
@@ -58,11 +142,11 @@ async function ensureDataDir() {
 }
 
 /**
- * UAC: sipp -sf <abs.xml> -m N -l L -r R <target>
- * UAS: sipp -sf <abs.xml>
+ * UAC: sipp -sf scenario.xml ...（cwd 为场景目录，便于 XML 内 ./xxx.pcap）
+ * UAS: 同上
  */
-function buildSippArgv({ mode, scenarioAbsPath, uac, csvAbsPath, localPort }) {
-  const argv = [SIPP_BIN, "-sf", scenarioAbsPath];
+function buildSippArgv({ mode, uac, csvAbsPath, localPort }) {
+  const argv = [SIPP_BIN, "-sf", SCENARIO_XML];
   if (csvAbsPath) {
     argv.push("-inf", csvAbsPath);
   }
@@ -124,27 +208,55 @@ function broadcast(runId, obj) {
 async function listScenarios(q) {
   let entries = [];
   try {
-    entries = await fs.readdir(DATA_DIR);
+    entries = await fs.readdir(DATA_DIR, { withFileTypes: true });
   } catch {
     return [];
   }
-  const out = [];
-  for (const f of entries) {
-    if (!f.endsWith(".meta.json")) continue;
-    const id = f.replace(/\.meta\.json$/i, "");
-    if (!isUuid(id)) continue;
-    const raw = await fs.readFile(path.join(DATA_DIR, f), "utf8");
-    const m = JSON.parse(raw);
-    if (q && !String(m.name).toLowerCase().includes(String(q).toLowerCase())) {
-      continue;
+  const seen = new Map();
+  const qLower = q ? String(q).toLowerCase() : "";
+
+  for (const ent of entries) {
+    if (ent.name === "csv") continue;
+
+    if (ent.isDirectory() && isUuid(ent.name)) {
+      const id = ent.name;
+      try {
+        const raw = await fs.readFile(scenarioMetaPath(id), "utf8");
+        const m = JSON.parse(raw);
+        if (qLower && !String(m.name).toLowerCase().includes(qLower)) continue;
+        seen.set(id, {
+          id,
+          name: m.name,
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        });
+      } catch {
+        /* 目录存在但无 meta，忽略 */
+      }
     }
-    out.push({
-      id,
-      name: m.name,
-      createdAt: m.createdAt,
-      updatedAt: m.updatedAt,
-    });
+
+    if (ent.isFile() && ent.name.endsWith(".meta.json")) {
+      if (ent.name.endsWith(".csv.meta.json")) continue;
+      const id = ent.name.replace(/\.meta\.json$/i, "");
+      if (!isUuid(id)) continue;
+      if (seen.has(id)) continue;
+      try {
+        const raw = await fs.readFile(legacyMetaPath(id), "utf8");
+        const m = JSON.parse(raw);
+        if (qLower && !String(m.name).toLowerCase().includes(qLower)) continue;
+        seen.set(id, {
+          id,
+          name: m.name,
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        });
+      } catch {
+        /* ignore */
+      }
+    }
   }
+
+  const out = [...seen.values()];
   out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
   return out;
 }
@@ -195,6 +307,22 @@ async function main() {
       }
     },
   });
+  const mediaUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MEDIA_MAX_BYTES },
+    fileFilter: (_req, file, cb) => {
+      const original = String(file.originalname || "").toLowerCase();
+      if (
+        original.endsWith(".wav") ||
+        original.endsWith(".pcap") ||
+        original.endsWith(".pcapng")
+      ) {
+        cb(null, true);
+      } else {
+        cb(new Error("仅支持 .wav / .pcap / .pcapng"));
+      }
+    },
+  });
   app.use(cors());
   app.use(express.json({ limit: "8mb" }));
 
@@ -221,8 +349,9 @@ async function main() {
       const id = randomUUID();
       const now = new Date().toISOString();
       const meta = { name, createdAt: now, updatedAt: now };
-      await fs.writeFile(xmlPath(id), content, "utf8");
-      await fs.writeFile(metaPath(id), JSON.stringify(meta, null, 2), "utf8");
+      await fs.mkdir(scenarioDir(id), { recursive: true });
+      await fs.writeFile(scenarioXmlPath(id), content, "utf8");
+      await fs.writeFile(scenarioMetaPath(id), JSON.stringify(meta, null, 2), "utf8");
       res.status(201).json({ id, ...meta, content });
     } catch (e) {
       res.status(500).json({ error: String(e?.message || e) });
@@ -233,10 +362,11 @@ async function main() {
     try {
       const { id } = req.params;
       if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
-      const raw = await fs.readFile(metaPath(id), "utf8").catch(() => null);
+      await migrateLegacyScenarioIfNeeded(id);
+      const raw = await fs.readFile(scenarioMetaPath(id), "utf8").catch(() => null);
       if (!raw) return res.status(404).json({ error: "不存在" });
       const m = JSON.parse(raw);
-      const content = await fs.readFile(xmlPath(id), "utf8");
+      const content = await fs.readFile(scenarioXmlPath(id), "utf8");
       res.json({ id, ...m, content });
     } catch (e) {
       res.status(500).json({ error: String(e?.message || e) });
@@ -251,7 +381,7 @@ async function main() {
       const content = String(req.body?.content ?? "");
       if (!name) return res.status(400).json({ error: "name 必填" });
       if (!content.trim()) return res.status(400).json({ error: "content 不能为空" });
-      const prev = await fs.readFile(metaPath(id), "utf8").catch(() => null);
+      const prev = await fs.readFile(scenarioMetaPath(id), "utf8").catch(() => null);
       if (!prev) return res.status(404).json({ error: "不存在" });
       const old = JSON.parse(prev);
       const now = new Date().toISOString();
@@ -260,8 +390,10 @@ async function main() {
         createdAt: old.createdAt || now,
         updatedAt: now,
       };
-      await fs.writeFile(xmlPath(id), content, "utf8");
-      await fs.writeFile(metaPath(id), JSON.stringify(meta, null, 2), "utf8");
+      await migrateLegacyScenarioIfNeeded(id);
+      await fs.mkdir(scenarioDir(id), { recursive: true });
+      await fs.writeFile(scenarioXmlPath(id), content, "utf8");
+      await fs.writeFile(scenarioMetaPath(id), JSON.stringify(meta, null, 2), "utf8");
       res.json({ id, ...meta, content });
     } catch (e) {
       res.status(500).json({ error: String(e?.message || e) });
@@ -272,8 +404,82 @@ async function main() {
     try {
       const { id } = req.params;
       if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
-      await fs.unlink(metaPath(id)).catch(() => {});
-      await fs.unlink(xmlPath(id)).catch(() => {});
+      await fs.rm(scenarioDir(id), { recursive: true, force: true }).catch(() => {});
+      await fs.unlink(legacyMetaPath(id)).catch(() => {});
+      await fs.unlink(legacyXmlPath(id)).catch(() => {});
+      res.status(204).end();
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.get("/api/scenarios/:id/media", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      await migrateLegacyScenarioIfNeeded(id);
+      try {
+        await fs.access(scenarioMetaPath(id));
+      } catch {
+        return res.status(404).json({ error: "场景不存在" });
+      }
+      const dir = scenarioDir(id);
+      const names = await fs.readdir(dir);
+      const files = [];
+      for (const n of names) {
+        if (n === SCENARIO_XML || n === SCENARIO_META) continue;
+        if (!isSafeMediaFilename(n)) continue;
+        const fp = path.join(dir, n);
+        const st = await fs.stat(fp);
+        if (st.isFile()) {
+          files.push({
+            name: n,
+            size: st.size,
+            updatedAt: st.mtime.toISOString(),
+          });
+        }
+      }
+      files.sort((a, b) => a.name.localeCompare(b.name));
+      res.json(files);
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.post("/api/scenarios/:id/media", mediaUpload.single("file"), async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const file = req.file;
+      if (!file?.buffer?.length) return res.status(400).json({ error: "file 必填" });
+      const safe = path.basename(String(file.originalname || "file"));
+      if (!isSafeMediaFilename(safe)) {
+        return res.status(400).json({ error: "非法文件名或扩展名" });
+      }
+      await migrateLegacyScenarioIfNeeded(id);
+      try {
+        await fs.access(scenarioMetaPath(id));
+      } catch {
+        return res.status(404).json({ error: "场景不存在" });
+      }
+      const dest = path.join(scenarioDir(id), safe);
+      await fs.writeFile(dest, file.buffer);
+      res.status(201).json({ name: safe, size: file.size });
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.delete("/api/scenarios/:id/media/:filename", async (req, res) => {
+    try {
+      const { id, filename } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const safe = path.basename(String(filename || ""));
+      if (!isSafeMediaFilename(safe)) {
+        return res.status(400).json({ error: "非法文件名" });
+      }
+      await migrateLegacyScenarioIfNeeded(id);
+      await fs.unlink(path.join(scenarioDir(id), safe)).catch(() => {});
       res.status(204).end();
     } catch (e) {
       res.status(500).json({ error: String(e?.message || e) });
@@ -385,7 +591,7 @@ async function main() {
       }
 
       try {
-        await fs.access(xmlPath(scenarioId));
+        await resolveScenarioXmlAbs(scenarioId);
       } catch {
         return res.status(404).json({ error: "场景不存在" });
       }
@@ -434,10 +640,10 @@ async function main() {
         uac = { target, maxCalls, intervalSec, callsPerInterval, maxConcurrent };
       }
 
-      const scenarioAbs = path.resolve(xmlPath(scenarioId));
+      const scenarioXmlAbs = await resolveScenarioXmlAbs(scenarioId);
+      const scenarioCwd = path.dirname(scenarioXmlAbs);
       const argvFull = buildSippArgv({
         mode,
-        scenarioAbsPath: scenarioAbs,
         uac: uac || {},
         csvAbsPath,
         localPort,
@@ -458,6 +664,7 @@ async function main() {
       const child = spawn(argvFull[0], argv, {
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
+        cwd: scenarioCwd,
         env: process.env,
       });
       rec.child = child;
