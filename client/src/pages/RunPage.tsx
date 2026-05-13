@@ -2,33 +2,81 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Card,
+  Col,
   Form,
   Input,
   InputNumber,
   Radio,
+  Row,
   Select,
   Space,
+  Statistic,
+  Switch,
+  Tabs,
   Typography,
   message,
 } from "antd";
 import {
   fetchCsvs,
   fetchScenarios,
+  fetchRunReport,
   getActiveRun,
+  runReportHtmlUrl,
   runStreamWebSocketUrl,
   startRun,
   stopRun,
   type CsvMeta,
   type RunMode,
+  type RunReport,
   type ScenarioMeta,
 } from "../api";
 
-const MAX_LOG_LINES = 2000;
+const MAX_CONSOLE_LINES = 2000;
+const MAX_SIP_LINES = 5000;
+const MAX_STAT_LINES = 1500;
 
 type WsPayload =
   | { type: "line"; channel: "stdout" | "stderr"; text: string }
   | { type: "exit"; code: number | null; signal?: string | null }
-  | { type: "start"; argv: string[] };
+  | { type: "start"; argv: string[] }
+  | { type: "sip"; text: string }
+  | { type: "stat"; text: string }
+  | {
+      type: "metrics";
+      currentCall: number;
+      successfulCall: string;
+      failedCall: string;
+      incomingCall: string;
+      outgoingCall: string;
+      callRate: string;
+    };
+
+/** 发往服务端的订阅偏好（减轻高并发时信令与统计 CSV 推送量） */
+function prefsPayload(receiveSip: boolean, receiveStat: boolean) {
+  return JSON.stringify({
+    type: "prefs",
+    receiveSip,
+    receiveStat,
+  });
+}
+
+function pushCapped(prev: string[], line: string, max: number): string[] {
+  const next = prev.concat(line);
+  if (next.length > max) return next.slice(next.length - max);
+  return next;
+}
+
+async function pollRunReport(runId: string): Promise<RunReport | null> {
+  for (let i = 0; i < 20; i += 1) {
+    await new Promise((r) => setTimeout(r, 400));
+    try {
+      return await fetchRunReport(runId);
+    } catch {
+      /* 报告可能尚未落盘 */
+    }
+  }
+  return null;
+}
 
 export default function RunPage() {
   const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
@@ -38,8 +86,23 @@ export default function RunPage() {
   const [mode, setMode] = useState<RunMode>("uac");
   const [runId, setRunId] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
-  const [logs, setLogs] = useState<string[]>([]);
+  const [consoleLines, setConsoleLines] = useState<string[]>([]);
+  const [sipLines, setSipLines] = useState<string[]>([]);
+  const [statLines, setStatLines] = useState<string[]>([]);
+  const [metrics, setMetrics] = useState<{
+    currentCall: number;
+    successfulCall: string;
+    failedCall: string;
+    incomingCall: string;
+    outgoingCall: string;
+    callRate: string;
+  } | null>(null);
+  const [report, setReport] = useState<RunReport | null>(null);
+  const [receiveSipStream, setReceiveSipStream] = useState(true);
+  const [receiveStatStream, setReceiveStatStream] = useState(true);
   const wsRef = useRef<WebSocket | null>(null);
+  const receiveSipRef = useRef(true);
+  const receiveStatRef = useRef(true);
   const [form] = Form.useForm<{
     scenarioId: string;
     csvId?: string;
@@ -83,12 +146,8 @@ export default function RunPage() {
     void loadCsvs();
   }, [loadCsvs]);
 
-  const appendLog = useCallback((line: string) => {
-    setLogs((prev) => {
-      const next = prev.concat(line);
-      if (next.length > MAX_LOG_LINES) return next.slice(next.length - MAX_LOG_LINES);
-      return next;
-    });
+  const appendConsole = useCallback((line: string) => {
+    setConsoleLines((prev) => pushCapped(prev, line, MAX_CONSOLE_LINES));
   }, []);
 
   const disconnectWs = useCallback(() => {
@@ -98,12 +157,28 @@ export default function RunPage() {
     }
   }, []);
 
+  useEffect(() => {
+    receiveSipRef.current = receiveSipStream;
+  }, [receiveSipStream]);
+
+  useEffect(() => {
+    receiveStatRef.current = receiveStatStream;
+  }, [receiveStatStream]);
+
+  const sendStreamPrefs = useCallback((ws: WebSocket) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    ws.send(prefsPayload(receiveSipRef.current, receiveStatRef.current));
+  }, []);
+
   const connectWs = useCallback(
     (id: string) => {
       disconnectWs();
       const url = runStreamWebSocketUrl(id);
       const ws = new WebSocket(url);
       wsRef.current = ws;
+      ws.onopen = () => {
+        sendStreamPrefs(ws);
+      };
       ws.onmessage = (ev) => {
         try {
           const data = JSON.parse(String(ev.data)) as WsPayload;
@@ -111,17 +186,38 @@ export default function RunPage() {
             const prefix = data.channel === "stderr" ? "[stderr] " : "";
             const lines = data.text.replace(/\r$/, "").split("\n");
             for (const line of lines) {
-              if (line.length) appendLog(prefix + line);
+              if (line.length) appendConsole(prefix + line);
             }
           } else if (data.type === "start") {
-            appendLog(`# 命令: ${data.argv.join(" ")}`);
+            appendConsole(`# 命令: ${data.argv.join(" ")}`);
+          } else if (data.type === "sip") {
+            setSipLines((prev) => pushCapped(prev, data.text, MAX_SIP_LINES));
+          } else if (data.type === "stat") {
+            setStatLines((prev) => pushCapped(prev, data.text, MAX_STAT_LINES));
+          } else if (data.type === "metrics") {
+            setMetrics({
+              currentCall: data.currentCall,
+              successfulCall: data.successfulCall,
+              failedCall: data.failedCall,
+              incomingCall: data.incomingCall,
+              outgoingCall: data.outgoingCall,
+              callRate: data.callRate,
+            });
           } else if (data.type === "exit") {
-            appendLog(`# 进程结束 code=${data.code ?? "null"} signal=${data.signal ?? ""}`);
+            appendConsole(`# 进程结束 code=${data.code ?? "null"} signal=${data.signal ?? ""}`);
             setRunning(false);
+            void (async () => {
+              const rpt = await pollRunReport(id);
+              if (rpt) {
+                setReport(rpt);
+              } else {
+                message.warning("报告暂未生成，可稍后刷新页面重试");
+              }
+            })();
             disconnectWs();
           }
         } catch {
-          appendLog(String(ev.data));
+          appendConsole(String(ev.data));
         }
       };
       ws.onerror = () => {
@@ -131,8 +227,15 @@ export default function RunPage() {
         wsRef.current = null;
       };
     },
-    [appendLog, disconnectWs],
+    [appendConsole, disconnectWs, sendStreamPrefs],
   );
+
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      sendStreamPrefs(ws);
+    }
+  }, [receiveSipStream, receiveStatStream, sendStreamPrefs]);
 
   useEffect(() => {
     return () => disconnectWs();
@@ -181,7 +284,11 @@ export default function RunPage() {
           return;
         }
       }
-      setLogs([]);
+      setConsoleLines([]);
+      setSipLines([]);
+      setStatLines([]);
+      setMetrics(null);
+      setReport(null);
       const body =
         mode === "uac"
           ? {
@@ -224,6 +331,8 @@ export default function RunPage() {
     }
   };
 
+  const reportHtmlHref = runId ? runReportHtmlUrl(runId) : "";
+
   return (
     <Card
       title="运行脚本"
@@ -240,7 +349,9 @@ export default function RunPage() {
     >
       <Typography.Paragraph type="secondary">
         UAC 模式会向对端发起呼叫；UAS 模式在本地监听。运行 SIPp 时工作目录为场景目录，XML 内请用{" "}
-        <Typography.Text code>./xxx.wav</Typography.Text> 等形式引用同级媒体文件。日志通过 WebSocket 实时推送。
+        <Typography.Text code>./xxx.wav</Typography.Text>{" "}
+        等形式引用同级媒体文件。默认启用 SIPp trace（统计 CSV、信令日志等），数据经 WebSocket
+        推送；可通过环境变量 <Typography.Text code>SIPP_TRACE=0</Typography.Text> 关闭。
       </Typography.Paragraph>
 
       <Form
@@ -363,14 +474,117 @@ export default function RunPage() {
       </Form>
 
       <Typography.Title level={5} style={{ marginTop: 24 }}>
-        实时输出
+        实时指标
       </Typography.Title>
-      <Input.TextArea
-        readOnly
-        value={logs.join("\n")}
-        rows={18}
-        style={{ fontFamily: "monospace", fontSize: 12 }}
+      <Typography.Paragraph type="secondary" style={{ marginTop: -8 }}>
+        当前并发等指标来自 SIPp 统计 CSV（<Typography.Text code>-trace_stat</Typography.Text>，约每秒一行）。若长时间无数据，请确认镜像内为 SIPp 3.x 且未设置{" "}
+        <Typography.Text code>SIPP_TRACE=0</Typography.Text>。
+      </Typography.Paragraph>
+      <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+        <Col xs={12} sm={8} md={6}>
+          <Statistic title="当前并发呼叫" value={metrics?.currentCall ?? "—"} />
+        </Col>
+        <Col xs={12} sm={8} md={6}>
+          <Statistic title="成功呼叫(C)" value={metrics?.successfulCall || "—"} />
+        </Col>
+        <Col xs={12} sm={8} md={6}>
+          <Statistic title="失败呼叫(C)" value={metrics?.failedCall || "—"} />
+        </Col>
+        <Col xs={12} sm={8} md={6}>
+          <Statistic title="呼叫速率(C)" value={metrics?.callRate || "—"} />
+        </Col>
+        <Col xs={12} sm={8} md={6}>
+          <Statistic title="呼入(C)" value={metrics?.incomingCall || "—"} />
+        </Col>
+        <Col xs={12} sm={8} md={6}>
+          <Statistic title="呼出(C)" value={metrics?.outgoingCall || "—"} />
+        </Col>
+      </Row>
+
+      <Typography.Title level={5}>实时输出</Typography.Title>
+      <Typography.Paragraph type="secondary" style={{ marginTop: -8 }}>
+        高并发压测时信令与统计 CSV 行数很多。可用下方开关即时停止向本页推送对应数据（已显示内容会保留；顶部「实时指标」仍随统计 CSV
+        更新，不受「统计 CSV」推送开关影响）。关闭推送后服务端仍会读 trace 并维护历史缓冲，主要减轻浏览器与网络负载。
+      </Typography.Paragraph>
+      <Space wrap style={{ marginBottom: 12 }}>
+        <Space>
+          <Typography.Text>推送 SIP 信令</Typography.Text>
+          <Switch
+            checked={receiveSipStream}
+            onChange={(v) => setReceiveSipStream(v)}
+            checkedChildren="开"
+            unCheckedChildren="停"
+          />
+        </Space>
+        <Space>
+          <Typography.Text>推送统计 CSV</Typography.Text>
+          <Switch
+            checked={receiveStatStream}
+            onChange={(v) => setReceiveStatStream(v)}
+            checkedChildren="开"
+            unCheckedChildren="停"
+          />
+        </Space>
+      </Space>
+      <Tabs
+        items={[
+          {
+            key: "sip",
+            label: "SIP 信令",
+            children: (
+              <Input.TextArea
+                readOnly
+                value={sipLines.join("\n")}
+                rows={16}
+                style={{ fontFamily: "monospace", fontSize: 12 }}
+              />
+            ),
+          },
+          {
+            key: "stat",
+            label: "统计 CSV",
+            children: (
+              <Input.TextArea
+                readOnly
+                value={statLines.join("\n")}
+                rows={16}
+                style={{ fontFamily: "monospace", fontSize: 12 }}
+              />
+            ),
+          },
+          {
+            key: "console",
+            label: "控制台",
+            children: (
+              <Input.TextArea
+                readOnly
+                value={consoleLines.join("\n")}
+                rows={16}
+                style={{ fontFamily: "monospace", fontSize: 12 }}
+              />
+            ),
+          },
+        ]}
       />
+
+      {report ? (
+        <>
+          <Typography.Title level={5} style={{ marginTop: 24 }}>
+            压测报告
+          </Typography.Title>
+          <Space wrap style={{ marginBottom: 8 }}>
+            <Button type="link" href={reportHtmlHref} target="_blank" rel="noreferrer">
+              在新标签打开 HTML 报告
+            </Button>
+          </Space>
+          <Input.TextArea
+            readOnly
+            value={JSON.stringify(report, null, 2)}
+            rows={12}
+            style={{ fontFamily: "monospace", fontSize: 12 }}
+          />
+        </>
+      ) : null}
     </Card>
   );
 }

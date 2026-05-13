@@ -3,7 +3,10 @@ import cors from "cors";
 import { WebSocketServer } from "ws";
 import { spawn } from "child_process";
 import fs from "fs/promises";
+import { createReadStream } from "fs";
+import readline from "readline";
 import path from "path";
+import os from "os";
 import { createServer } from "http";
 import { randomUUID } from "crypto";
 import { fileURLToPath } from "url";
@@ -15,6 +18,7 @@ const PORT = Number(process.env.PORT || 17080);
 const DATA_DIR =
   process.env.DATA_DIR || path.join(process.cwd(), "data", "scenarios");
 const CSV_DIR = process.env.CSV_DIR || path.join(DATA_DIR, "csv");
+const REPORTS_DIR = path.join(DATA_DIR, "reports");
 const SIPP_BIN = process.env.SIPP_BIN || "sipp";
 const PUBLIC_DIR =
   process.env.PUBLIC_DIR || path.join(__dirname, "..", "public");
@@ -29,9 +33,31 @@ const SCENARIO_META = "meta.json";
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-const MAX_HISTORY_LINES = 800;
+const MAX_HISTORY_LINES = 2500;
 
-/** @typedef {{ subscribers: Set<import('ws')>, child: import('child_process').ChildProcess | null, history: string[], argv: string[] }} RunRecord */
+/**
+ * @typedef {{
+ *   subscribers: Set<import('ws')>,
+ *   child: import('child_process').ChildProcess | null,
+ *   history: string[],
+ *   argv: string[],
+ *   scenarioId: string,
+ *   runMode: string,
+ *   startedAt: string,
+ *   scenarioCwd: string,
+ *   traceEnabled: boolean,
+ *   tracePaths: { messages: string | null, stat: string | null },
+ *   statHeaderLine: string,
+ *   messagesRemain: string,
+ *   statRemain: string,
+ *   messagesOff: number,
+ *   statOff: number,
+ *   traceTimer: ReturnType<typeof setInterval> | null,
+ *   sippPid: number | null,
+ *   reportJsonPath: string | null,
+ *   reportHtmlPath: string | null,
+ * }} RunRecord
+ */
 
 /** @type {Map<string, RunRecord>} */
 const runs = new Map();
@@ -139,14 +165,361 @@ function isUuid(id) {
 async function ensureDataDir() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.mkdir(CSV_DIR, { recursive: true });
+  await fs.mkdir(REPORTS_DIR, { recursive: true });
+}
+
+function sippTraceEnabled() {
+  return String(process.env.SIPP_TRACE || "").trim() !== "0";
+}
+
+/**
+ * SIPp 日志前缀与 `scenario_file` 一致：为 `-sf` 主文件名去掉 `.xml` 后的 stem（见 SIPp scenario::setFileName），
+ * 例如 `scenario.xml` → `scenario_<pid>_messages.log`，而非 `scenario.xml_<pid>_...`。
+ * @param {string} sfBasename 与传给 SIPp 的 `-sf` 参数 basename 一致（本项目固定为 scenario.xml）
+ */
+function sippTraceStemFromSfBasename(sfBasename) {
+  const base = path.basename(String(sfBasename || ""));
+  if (/\.xml$/i.test(base)) return base.slice(0, -4);
+  return base;
+}
+
+function traceLogsForPid(cwd, pid) {
+  const stem = sippTraceStemFromSfBasename(SCENARIO_XML);
+  const pre = `${stem}_${pid}`;
+  return {
+    screen: path.join(cwd, `${pre}_screen.log`),
+    messages: path.join(cwd, `${pre}_messages.log`),
+  };
+}
+
+function statCsvPathForRun(cwd, runId) {
+  return path.join(cwd, `wellsipp-${runId}.csv`);
+}
+
+function detectDelimiter(headerLine) {
+  const sc = (headerLine.match(/;/g) || []).length;
+  const cc = (headerLine.match(/,/g) || []).length;
+  if (sc === 0 && cc === 0) return ";";
+  return sc >= cc ? ";" : ",";
+}
+
+function splitBufLines(buf, chunk) {
+  const s = buf + chunk;
+  const parts = s.split(/\r?\n/);
+  const remainder = parts.pop() ?? "";
+  return { lines: parts, remainder };
+}
+
+async function readFileRange(filePath, startOff) {
+  try {
+    const st = await fs.stat(filePath);
+    const sz = st.size;
+    if (sz <= startOff) return { text: "", nextOff: startOff };
+    const fh = await fs.open(filePath, "r");
+    try {
+      const len = sz - startOff;
+      const buf = Buffer.alloc(len);
+      await fh.read(buf, 0, len, startOff);
+      return { text: buf.toString("utf8"), nextOff: sz };
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return { text: "", nextOff: startOff };
+  }
+}
+
+/** @param {RunRecord} rec */
+function stopTraceTail(rec) {
+  if (rec.traceTimer) {
+    clearInterval(rec.traceTimer);
+    rec.traceTimer = null;
+  }
+}
+
+/** @param {RunRecord} rec */
+async function tickTraceTail(runId, rec) {
+  if (!rec.traceEnabled || !rec.tracePaths) return;
+
+  const kinds = [
+    { kind: "messages", ws: "sip", off: "messagesOff", rem: "messagesRemain" },
+    { kind: "stat", ws: "stat", off: "statOff", rem: "statRemain" },
+  ];
+
+  for (const { kind, ws, off, rem } of kinds) {
+    const fp = rec.tracePaths[kind];
+    if (!fp) continue;
+    let remainder = rec[rem] || "";
+    const startOff = rec[off] || 0;
+    const { text, nextOff } = await readFileRange(fp, startOff);
+    if (!text) continue;
+    rec[off] = nextOff;
+    const { lines, remainder: r2 } = splitBufLines(remainder, text);
+    rec[rem] = r2;
+    for (const line of lines) {
+      if (ws === "stat") {
+        if (line.includes("StartTime") && line.includes("CurrentCall")) {
+          rec.statHeaderLine = line;
+        } else if (rec.statHeaderLine && line.trim()) {
+          const delim = detectDelimiter(rec.statHeaderLine);
+          const headers = rec.statHeaderLine.split(delim).map((x) => x.trim());
+          const cells = line.split(delim);
+          const pick = (name) => {
+            const i = headers.indexOf(name);
+            return i >= 0 && cells[i] !== undefined ? String(cells[i]).trim() : "";
+          };
+          const idx = headers.indexOf("CurrentCall");
+          const currentCall = idx >= 0 && cells[idx] !== undefined ? Number(cells[idx]) : NaN;
+          if (!Number.isNaN(currentCall)) {
+            broadcast(runId, {
+              type: "metrics",
+              currentCall,
+              successfulCall: pick("SuccessfulCall(C)"),
+              failedCall: pick("FailedCall(C)"),
+              incomingCall: pick("IncomingCall(C)"),
+              outgoingCall: pick("OutgoingCall(C)"),
+              callRate: pick("CallRate(C)"),
+            });
+          }
+        }
+        broadcast(runId, { type: "stat", text: line });
+      } else {
+        broadcast(runId, { type: ws, text: line });
+      }
+    }
+  }
+}
+
+/** @param {RunRecord} rec */
+function startTraceTail(runId, rec) {
+  if (!rec.traceEnabled) return;
+  stopTraceTail(rec);
+  rec.traceTimer = setInterval(() => {
+    void tickTraceTail(runId, rec);
+  }, 400);
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function readTailBytes(filePath, maxBytes) {
+  try {
+    const st = await fs.stat(filePath);
+    const sz = st.size;
+    const start = Math.max(0, sz - maxBytes);
+    const fh = await fs.open(filePath, "r");
+    try {
+      const len = sz - start;
+      const buf = Buffer.alloc(len);
+      if (len > 0) await fh.read(buf, 0, len, start);
+      return buf.toString("utf8");
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return "";
+  }
+}
+
+async function scanSipMessageStats(messagesPath, maxLines) {
+  const counts = {
+    lines: 0,
+    INVITE: 0,
+    REGISTER: 0,
+    BYE: 0,
+    ACK: 0,
+    responses: 0,
+  };
+  try {
+    await fs.access(messagesPath);
+  } catch {
+    return counts;
+  }
+  const stream = createReadStream(messagesPath, { encoding: "utf8" });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  for await (const line of rl) {
+    counts.lines += 1;
+    if (line.includes(" INVITE ")) counts.INVITE += 1;
+    if (line.includes(" REGISTER ")) counts.REGISTER += 1;
+    if (line.includes(" BYE ")) counts.BYE += 1;
+    if (line.includes(" ACK ")) counts.ACK += 1;
+    if (line.includes("SIP/2.0 ")) counts.responses += 1;
+    if (counts.lines >= maxLines) break;
+  }
+  return counts;
+}
+
+/** @param {RunRecord} rec */
+async function writeRunReport(runId, rec, exitCode, exitSignal) {
+  await fs.mkdir(REPORTS_DIR, { recursive: true });
+  const endedAt = new Date().toISOString();
+  const jsonPath = path.join(REPORTS_DIR, `${runId}.json`);
+  const htmlPath = path.join(REPORTS_DIR, `${runId}.html`);
+
+  if (!rec.traceEnabled) {
+    const report = {
+      runId,
+      scenarioId: rec.scenarioId,
+      mode: rec.runMode,
+      startedAt: rec.startedAt,
+      endedAt,
+      argv: rec.argv,
+      exit: { code: exitCode ?? null, signal: exitSignal ?? null },
+      summary: { note: "SIPP_TRACE=0 或未启用 trace，无统计 CSV / 信令文件" },
+    };
+    await fs.writeFile(jsonPath, JSON.stringify(report, null, 2), "utf8");
+    const html = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/><title>压测报告</title></head><body>
+<h1>SIPp 压测报告（精简）</h1><p>未启用 trace，详见 JSON。</p>
+<pre>${escapeHtml(JSON.stringify(report, null, 2))}</pre></body></html>`;
+    await fs.writeFile(htmlPath, html, "utf8");
+    rec.reportJsonPath = jsonPath;
+    rec.reportHtmlPath = htmlPath;
+    return;
+  }
+
+  const logs = traceLogsForPid(rec.scenarioCwd, rec.sippPid);
+  const statPath = rec.tracePaths?.stat || statCsvPathForRun(rec.scenarioCwd, runId);
+
+  let lastMetricsLine = "";
+  try {
+    const full = await readTailBytes(statPath, 256 * 1024);
+    const lines = full.trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length) lastMetricsLine = lines[lines.length - 1];
+  } catch {
+    /* ignore */
+  }
+
+  let screenTail = "";
+  try {
+    screenTail = await readTailBytes(logs.screen, 64 * 1024);
+  } catch {
+    /* ignore */
+  }
+
+  let sipScan = {
+    lines: 0,
+    INVITE: 0,
+    REGISTER: 0,
+    BYE: 0,
+    ACK: 0,
+    responses: 0,
+  };
+  try {
+    sipScan = await scanSipMessageStats(logs.messages, 80000);
+  } catch {
+    /* ignore */
+  }
+
+  const report = {
+    runId,
+    scenarioId: rec.scenarioId,
+    mode: rec.runMode,
+    startedAt: rec.startedAt,
+    endedAt,
+    argv: rec.argv,
+    exit: { code: exitCode ?? null, signal: exitSignal ?? null },
+    artifacts: {
+      statCsv: path.basename(statPath),
+      screenLog: path.basename(logs.screen),
+      messagesLog: path.basename(logs.messages),
+    },
+    summary: {
+      statTailSample: lastMetricsLine.slice(0, 2000),
+      sipLogLinesScanned: sipScan.lines,
+      sipMethodHints: sipScan,
+      screenTailSample: screenTail.slice(0, 4000),
+    },
+  };
+
+  await fs.writeFile(jsonPath, JSON.stringify(report, null, 2), "utf8");
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/><title>压测报告 ${escapeHtml(runId)}</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:24px;color:#222}
+h1{font-size:1.25rem} table{border-collapse:collapse} td,th{border:1px solid #ccc;padding:6px 10px;font-size:0.9rem}
+pre{background:#f6f8fa;padding:12px;overflow:auto;font-size:12px;line-height:1.4}
+</style>
+</head>
+<body>
+<h1>SIPp 压测报告</h1>
+<table>
+<tr><th>runId</th><td>${escapeHtml(runId)}</td></tr>
+<tr><th>场景 ID</th><td>${escapeHtml(rec.scenarioId || "")}</td></tr>
+<tr><th>模式</th><td>${escapeHtml(rec.runMode || "")}</td></tr>
+<tr><th>开始</th><td>${escapeHtml(rec.startedAt || "")}</td></tr>
+<tr><th>结束</th><td>${escapeHtml(endedAt)}</td></tr>
+<tr><th>退出码</th><td>${escapeHtml(String(exitCode ?? ""))}</td></tr>
+<tr><th>信号</th><td>${escapeHtml(String(exitSignal ?? ""))}</td></tr>
+</table>
+<h2>命令行</h2>
+<pre>${escapeHtml((rec.argv || []).join(" "))}</pre>
+<h2>统计 CSV 末行片段</h2>
+<pre>${escapeHtml(lastMetricsLine.slice(0, 8000))}</pre>
+<h2>SIP 日志抽样统计（前 ${sipScan.lines} 行）</h2>
+<pre>${escapeHtml(JSON.stringify(sipScan, null, 2))}</pre>
+<h2>屏幕日志尾部</h2>
+<pre>${escapeHtml(screenTail.slice(0, 12000))}</pre>
+</body>
+</html>`;
+
+  await fs.writeFile(htmlPath, html, "utf8");
+  rec.reportJsonPath = jsonPath;
+  rec.reportHtmlPath = htmlPath;
+}
+
+/**
+ * SIPp 默认用本机主机名解析「本地 IP」；在容器/K8s 等环境中主机名常不可被 getaddrinfo 解析，
+ * UAS 会立刻以 255 退出（stderr: Can't get local IP address in getaddrinfo）。
+ * 优先使用环境变量 SIPP_LOCAL_IP；否则取本机首个非回环的 IPv4。
+ * @returns {string}
+ */
+function resolveSippBindIp() {
+  const fromEnv = String(process.env.SIPP_LOCAL_IP || "").trim();
+  if (fromEnv) return fromEnv;
+  const nets = os.networkInterfaces();
+  for (const addrs of Object.values(nets)) {
+    if (!addrs) continue;
+    for (const a of addrs) {
+      const isV4 = a.family === "IPv4" || a.family === 4;
+      if (isV4 && !a.internal && typeof a.address === "string") {
+        return a.address;
+      }
+    }
+  }
+  return "";
 }
 
 /**
  * UAC: sipp -sf scenario.xml ...（cwd 为场景目录，便于 XML 内 ./xxx.pcap）
  * UAS: 同上
  */
-function buildSippArgv({ mode, uac, csvAbsPath, localPort }) {
-  const argv = [SIPP_BIN, "-sf", SCENARIO_XML];
+function buildSippArgv({ mode, uac, csvAbsPath, localPort, trace, statCsvAbs }) {
+  const argv = [SIPP_BIN];
+  const bindIp = resolveSippBindIp();
+  if (bindIp) {
+    argv.push("-i", bindIp);
+  }
+  argv.push("-sf", SCENARIO_XML);
+  if (trace && statCsvAbs) {
+    argv.push(
+      "-nostdin",
+      "-trace_screen",
+      "-trace_msg",
+      "-trace_stat",
+      "-stf",
+      statCsvAbs,
+      "-fd",
+      "1",
+    );
+  }
   if (csvAbsPath) {
     argv.push("-inf", csvAbsPath);
   }
@@ -192,6 +565,18 @@ function stopChild(child) {
   }
 }
 
+/**
+ * 是否向该订阅者推送某类实时数据（高并发时客户端可关闭以减轻带宽与渲染压力）。
+ * @param {import('ws')} ws
+ * @param {{ type?: string }} obj
+ */
+function wsAcceptsStreamMessage(ws, obj) {
+  const t = obj?.type;
+  if (t === "sip" && ws.receiveSip === false) return false;
+  if (t === "stat" && ws.receiveStat === false) return false;
+  return true;
+}
+
 function broadcast(runId, obj) {
   const rec = runs.get(runId);
   if (!rec) return;
@@ -201,7 +586,9 @@ function broadcast(runId, obj) {
     rec.history.splice(0, rec.history.length - MAX_HISTORY_LINES);
   }
   for (const ws of rec.subscribers) {
-    if (ws.readyState === 1) ws.send(line);
+    if (ws.readyState !== 1) continue;
+    if (!wsAcceptsStreamMessage(ws, obj)) continue;
+    ws.send(line);
   }
 }
 
@@ -575,6 +962,59 @@ async function main() {
     }
   });
 
+  app.get("/api/runs/:id/report", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const p = path.join(REPORTS_DIR, `${id}.json`);
+      const raw = await fs.readFile(p, "utf8").catch(() => null);
+      if (!raw) return res.status(404).json({ error: "报告不存在或尚未生成" });
+      res.type("application/json").send(raw);
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.get("/api/runs/:id/report.html", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const p = path.join(REPORTS_DIR, `${id}.html`);
+      try {
+        await fs.access(p);
+      } catch {
+        return res.status(404).type("text/plain").send("报告不存在或尚未生成");
+      }
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.sendFile(path.resolve(p));
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.get("/api/runs/:id/traces", (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const rec = runs.get(id);
+      if (!rec) return res.status(404).json({ error: "run 不存在" });
+      const a = rec.tracePaths;
+      const logs =
+        rec.sippPid != null
+          ? traceLogsForPid(rec.scenarioCwd, rec.sippPid)
+          : null;
+      res.json({
+        artifacts: {
+          screen: logs?.screen ? path.basename(logs.screen) : null,
+          messages: a?.messages ? path.basename(a.messages) : null,
+          stat: a?.stat ? path.basename(a.stat) : null,
+        },
+      });
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
   app.post("/api/runs", async (req, res) => {
     try {
       if (activeRunId) {
@@ -642,21 +1082,42 @@ async function main() {
 
       const scenarioXmlAbs = await resolveScenarioXmlAbs(scenarioId);
       const scenarioCwd = path.dirname(scenarioXmlAbs);
+
+      const runId = randomUUID();
+      const trace = sippTraceEnabled();
+      const statCsvAbs = trace ? path.resolve(statCsvPathForRun(scenarioCwd, runId)) : null;
+
       const argvFull = buildSippArgv({
         mode,
         uac: uac || {},
         csvAbsPath,
         localPort,
+        trace,
+        statCsvAbs,
       });
       const argv = argvFull.slice(1);
 
-      const runId = randomUUID();
       /** @type {RunRecord} */
       const rec = {
         subscribers: new Set(),
         child: null,
         history: [],
         argv: argvFull,
+        scenarioId,
+        runMode: mode,
+        startedAt: new Date().toISOString(),
+        scenarioCwd,
+        traceEnabled: Boolean(trace && statCsvAbs),
+        tracePaths: { messages: null, stat: statCsvAbs },
+        statHeaderLine: "",
+        messagesRemain: "",
+        statRemain: "",
+        messagesOff: 0,
+        statOff: 0,
+        traceTimer: null,
+        sippPid: null,
+        reportJsonPath: null,
+        reportHtmlPath: null,
       };
       runs.set(runId, rec);
       activeRunId = runId;
@@ -668,6 +1129,15 @@ async function main() {
         env: process.env,
       });
       rec.child = child;
+      rec.sippPid = child.pid ?? null;
+      if (rec.traceEnabled && rec.sippPid) {
+        const logs = traceLogsForPid(scenarioCwd, rec.sippPid);
+        rec.tracePaths = {
+          messages: logs.messages,
+          stat: statCsvAbs,
+        };
+        startTraceTail(runId, rec);
+      }
 
       broadcast(runId, { type: "start", argv: argvFull });
 
@@ -678,7 +1148,12 @@ async function main() {
       child.stdout.on("data", pump("stdout"));
       child.stderr.on("data", pump("stderr"));
 
-      const onExit = (code, signal) => {
+      let closeHandled = false;
+      const handleClose = async (code, signal) => {
+        if (closeHandled) return;
+        closeHandled = true;
+        stopTraceTail(rec);
+        await tickTraceTail(runId, rec);
         broadcast(runId, {
           type: "exit",
           code: code ?? null,
@@ -686,16 +1161,24 @@ async function main() {
         });
         if (activeRunId === runId) activeRunId = null;
         rec.child = null;
+        try {
+          await writeRunReport(runId, rec, code, signal);
+        } catch (err) {
+          console.error("writeRunReport", err);
+        }
       };
+
       child.on("error", (err) => {
         broadcast(runId, {
           type: "line",
           channel: "stderr",
           text: `spawn error: ${err?.message || err}\n`,
         });
-        onExit(1, null);
+        void handleClose(1, null);
       });
-      child.on("close", (code, signal) => onExit(code, signal));
+      child.on("close", (code, signal) => {
+        void handleClose(code, signal);
+      });
 
       res.status(201).json({ runId });
     } catch (e) {
@@ -732,10 +1215,30 @@ async function main() {
         ws.close();
         return;
       }
+      ws.receiveSip = true;
+      ws.receiveStat = true;
       rec.subscribers.add(ws);
       for (const line of rec.history) {
-        if (ws.readyState === 1) ws.send(line);
+        if (ws.readyState !== 1) continue;
+        try {
+          const obj = JSON.parse(line);
+          if (!wsAcceptsStreamMessage(ws, obj)) continue;
+        } catch {
+          /* 非 JSON 历史行仍原样下发 */
+        }
+        ws.send(line);
       }
+      ws.on("message", (raw) => {
+        let data;
+        try {
+          data = JSON.parse(String(raw));
+        } catch {
+          return;
+        }
+        if (!data || data.type !== "prefs") return;
+        if (typeof data.receiveSip === "boolean") ws.receiveSip = data.receiveSip;
+        if (typeof data.receiveStat === "boolean") ws.receiveStat = data.receiveStat;
+      });
       ws.on("close", () => rec.subscribers.delete(ws));
     });
   });

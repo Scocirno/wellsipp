@@ -173,3 +173,31 @@ export function runStreamWebSocketUrl(runId: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}${API_BASE}/api/runs/${encodeURIComponent(runId)}/stream`;
 }
+
+export type RunReport = {
+  runId: string;
+  scenarioId: string;
+  mode: string;
+  startedAt: string;
+  endedAt: string;
+  argv: string[];
+  exit: { code: number | null; signal: string | null };
+  artifacts?: {
+    statCsv: string;
+    screenLog: string;
+    messagesLog: string;
+  };
+  summary: Record<string, unknown>;
+};
+
+export async function fetchRunReport(runId: string): Promise<RunReport> {
+  const res = await fetch(
+    `${API_BASE}/api/runs/${encodeURIComponent(runId)}/report`,
+  );
+  if (!res.ok) throw new Error(await res.text());
+  return res.json() as Promise<RunReport>;
+}
+
+export function runReportHtmlUrl(runId: string): string {
+  return `${API_BASE}/api/runs/${encodeURIComponent(runId)}/report.html`;
+}
