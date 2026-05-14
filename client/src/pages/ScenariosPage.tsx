@@ -14,7 +14,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import type { UploadProps } from "antd";
-import { UploadOutlined } from "@ant-design/icons";
+import { ImportOutlined, UploadOutlined } from "@ant-design/icons";
 import CodeMirror from "@uiw/react-codemirror";
 import { xml } from "@codemirror/lang-xml";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -36,6 +36,25 @@ import {
   type ScenarioMeta,
 } from "../api";
 
+/** 与 server `express.json({ limit: "8mb" })` 对齐，避免读入过大文件 */
+const SCENARIO_XML_UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 抛出后由上传弹窗 onOk 继续向上抛，Ant Design Modal 不会因点「创建」而关闭 */
+const UPLOAD_MODAL_STAY_OPEN = Symbol("UPLOAD_MODAL_STAY_OPEN");
+
+function isFormValidateError(e: unknown): boolean {
+  return (
+    typeof e === "object" &&
+    e !== null &&
+    "errorFields" in e &&
+    Array.isArray((e as { errorFields?: unknown }).errorFields)
+  );
+}
+
+function stripUtf8Bom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function validateXmlRough(content: string): string | undefined {
   const t = content.trim();
   if (!t) return "脚本内容不能为空";
@@ -48,6 +67,15 @@ function validateXmlRough(content: string): string | undefined {
     return "无法解析为 XML";
   }
   return undefined;
+}
+
+function readFileAsUtf8Text(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result ?? ""));
+    fr.onerror = () => reject(new Error("读取文件失败"));
+    fr.readAsText(file, "UTF-8");
+  });
 }
 
 export default function ScenariosPage() {
@@ -63,6 +91,10 @@ export default function ScenariosPage() {
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaRows, setMediaRows] = useState<ScenarioMediaFile[]>([]);
   const [form] = Form.useForm<{ name: string; content: string }>();
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [uploadSubmitting, setUploadSubmitting] = useState(false);
+  const [pendingXmlFile, setPendingXmlFile] = useState<File | null>(null);
+  const [uploadForm] = Form.useForm<{ name: string }>();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -116,6 +148,83 @@ export default function ScenariosPage() {
     setEditorValue(initial);
     form.setFieldsValue({ name: "", content: initial });
     setModalOpen(true);
+  };
+
+  const openUploadModal = () => {
+    uploadForm.resetFields();
+    setPendingXmlFile(null);
+    setUploadModalOpen(true);
+  };
+
+  const doFinishCreateFromUpload = async (nameTrim: string, content: string) => {
+    const created = await createScenario({ name: nameTrim, content });
+    setUploadModalOpen(false);
+    setPendingXmlFile(null);
+    uploadForm.resetFields();
+    setEditingId(created.id);
+    setEditorValue(content);
+    form.setFieldsValue({ name: created.name, content });
+    setModalOpen(true);
+    message.success(
+      "已创建，可继续上传 .wav / .pcap 等文件（与 scenario.xml 同目录）",
+    );
+    void load();
+    await loadMedia(created.id);
+  };
+
+  const handleUploadModalOk = async () => {
+    try {
+      const { name } = await uploadForm.validateFields();
+      const nameTrim = name.trim();
+      if (!nameTrim) {
+        message.warning("请输入名称");
+        throw UPLOAD_MODAL_STAY_OPEN;
+      }
+      if (!pendingXmlFile) {
+        message.warning("请选择 .xml 文件");
+        throw UPLOAD_MODAL_STAY_OPEN;
+      }
+      if (pendingXmlFile.size > SCENARIO_XML_UPLOAD_MAX_BYTES) {
+        message.error(
+          `文件大小不能超过 ${Math.floor(SCENARIO_XML_UPLOAD_MAX_BYTES / 1024 / 1024)}MB`,
+        );
+        throw UPLOAD_MODAL_STAY_OPEN;
+      }
+      setUploadSubmitting(true);
+      const raw = await readFileAsUtf8Text(pendingXmlFile);
+      const content = stripUtf8Bom(raw);
+      const xmlErr = validateXmlRough(content);
+      if (xmlErr) {
+        message.warning(xmlErr);
+        throw UPLOAD_MODAL_STAY_OPEN;
+      }
+      const all = await fetchScenarios("");
+      const dup = all.some(
+        (r) => r.name.trim().toLowerCase() === nameTrim.toLowerCase(),
+      );
+      if (dup) {
+        const go = await new Promise<boolean>((resolve) => {
+          Modal.confirm({
+            title: "已有同名场景",
+            content:
+              "列表中已存在相同名称（忽略英文大小写）的脚本，确定仍要创建新脚本吗？",
+            okText: "仍要创建",
+            cancelText: "取消",
+            onOk: () => resolve(true),
+            onCancel: () => resolve(false),
+          });
+        });
+        if (!go) throw UPLOAD_MODAL_STAY_OPEN;
+      }
+      await doFinishCreateFromUpload(nameTrim, content);
+    } catch (e: unknown) {
+      if (e === UPLOAD_MODAL_STAY_OPEN) throw e;
+      if (isFormValidateError(e)) throw e;
+      if (e instanceof Error && e.message) message.error(e.message);
+      throw e;
+    } finally {
+      setUploadSubmitting(false);
+    }
   };
 
   const openEdit = async (record: ScenarioMeta) => {
@@ -353,6 +462,9 @@ export default function ScenariosPage() {
             <Button type="primary" onClick={openCreate}>
               新建脚本
             </Button>
+            <Button icon={<ImportOutlined />} onClick={openUploadModal}>
+              上传脚本
+            </Button>
             <Button onClick={() => void load()} loading={loading}>
               刷新
             </Button>
@@ -363,7 +475,8 @@ export default function ScenariosPage() {
           每个场景为独立目录：主文件固定为 <Typography.Text code>scenario.xml</Typography.Text>
           ，可与多个 <Typography.Text code>.wav</Typography.Text> / <Typography.Text code>.pcap</Typography.Text>{" "}
           放在同一目录。运行 SIPp 时工作目录为该目录，XML 中请使用{" "}
-          <Typography.Text code>./文件名</Typography.Text> 引用。
+          <Typography.Text code>./文件名</Typography.Text> 引用。也可点击「上传脚本」从本地选择单个{" "}
+          <Typography.Text code>.xml</Typography.Text> 导入为主场景文件。
         </Typography.Paragraph>
         <Table<ScenarioMeta>
           rowKey="id"
@@ -408,6 +521,71 @@ export default function ScenariosPage() {
           pagination={{ pageSize: 8 }}
         />
       </Card>
+
+      <Modal
+        title="上传脚本"
+        open={uploadModalOpen}
+        onCancel={() => {
+          setUploadModalOpen(false);
+          setPendingXmlFile(null);
+          uploadForm.resetFields();
+        }}
+        okText="创建"
+        cancelText="取消"
+        confirmLoading={uploadSubmitting}
+        onOk={() => void handleUploadModalOk()}
+        destroyOnClose
+      >
+        <Form form={uploadForm} layout="vertical" preserve={false}>
+          <Form.Item
+            name="name"
+            label="场景名称"
+            rules={[{ required: true, message: "请输入场景名称" }]}
+          >
+            <Input
+              placeholder={
+                pendingXmlFile
+                  ? pendingXmlFile.name.replace(/\.xml$/i, "") || "例如：注册压测"
+                  : "例如：注册压测"
+              }
+            />
+          </Form.Item>
+          <Form.Item label="XML 文件" required>
+            <Upload
+              accept=".xml,application/xml,text/xml"
+              maxCount={1}
+              fileList={
+                pendingXmlFile
+                  ? [
+                      {
+                        uid: "-1",
+                        name: pendingXmlFile.name,
+                        status: "done",
+                      },
+                    ]
+                  : []
+              }
+              beforeUpload={(file) => {
+                if (!file.name.toLowerCase().endsWith(".xml")) {
+                  message.error("仅支持 .xml 文件");
+                  return Upload.LIST_IGNORE;
+                }
+                setPendingXmlFile(file);
+                return false;
+              }}
+              onRemove={() => {
+                setPendingXmlFile(null);
+              }}
+            >
+              <Button icon={<UploadOutlined />}>选择 .xml 文件</Button>
+            </Upload>
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+              内容将保存为 <Typography.Text code>scenario.xml</Typography.Text>；单文件建议不超过{" "}
+              {Math.floor(SCENARIO_XML_UPLOAD_MAX_BYTES / 1024 / 1024)}MB。会自动去除 UTF-8 BOM。
+            </Typography.Paragraph>
+          </Form.Item>
+        </Form>
+      </Modal>
 
       <Modal
         title={editingId ? "编辑脚本" : "新建脚本"}
