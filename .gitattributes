@@ -1,0 +1,2 @@
+# 避免 Linux 容器 entrypoint 因 CRLF 出现 “exec … no such file or directory”
+docker-entrypoint.sh text eol=lf

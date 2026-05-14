@@ -11,6 +11,10 @@ services:
       DATA_DIR: /data/scenarios
       PUBLIC_DIR: /app/public
       SIPP_BIN: sipp
+      # 设为 1 / true / yes 时在同一容器内启动编排器（默认端口 17180，见 ORCHESTRATOR_PORT）
+      ENABLE_ORCHESTRATOR: "${ENABLE_ORCHESTRATOR:-0}"
+      ORCHESTRATOR_PORT: "${ORCHESTRATOR_PORT:-17180}"
+      # CATALOG_BASE_URL、WORKERS_JSON 可选；未设 WORKERS_JSON 时默认仅本容器 worker
     volumes:
       - wellsipp-scenarios:/data/scenarios
 

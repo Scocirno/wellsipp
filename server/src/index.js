@@ -713,8 +713,28 @@ async function main() {
   app.use(cors());
   app.use(express.json({ limit: "8mb" }));
 
+  function workerIngestToken() {
+    return String(process.env.WORKER_INGEST_TOKEN || "").trim();
+  }
+
+  /** 编排器向 worker 推送场景/CSV 时校验；未设置环境变量则不校验（仅建议内网使用）。 */
+  function requireWorkerToken(req, res, next) {
+    const expected = workerIngestToken();
+    if (!expected) return next();
+    const auth = req.headers.authorization || "";
+    const m = /^Bearer\s+(.+)$/i.exec(auth);
+    if (!m || String(m[1]).trim() !== expected) {
+      return res.status(401).json({ error: "需要有效的 Worker 同步 Token" });
+    }
+    next();
+  }
+
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, role: "worker" });
+  });
+
+  app.get("/api/bootstrap", (_req, res) => {
+    res.json({ mode: "worker" });
   });
 
   app.get("/api/scenarios", async (req, res) => {
@@ -833,6 +853,28 @@ async function main() {
     }
   });
 
+  app.get("/api/scenarios/:id/media/:filename", async (req, res) => {
+    try {
+      const { id, filename } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const safe = path.basename(String(filename || ""));
+      if (!isSafeMediaFilename(safe)) {
+        return res.status(400).json({ error: "非法文件名" });
+      }
+      await migrateLegacyScenarioIfNeeded(id);
+      try {
+        await fs.access(scenarioMetaPath(id));
+      } catch {
+        return res.status(404).json({ error: "场景不存在" });
+      }
+      const fp = path.join(scenarioDir(id), safe);
+      await fs.access(fp);
+      res.sendFile(path.resolve(fp));
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
   app.post("/api/scenarios/:id/media", mediaUpload.single("file"), async (req, res) => {
     try {
       const { id } = req.params;
@@ -939,6 +981,106 @@ async function main() {
       res.status(500).json({ error: String(e?.message || e) });
     }
   });
+
+  /** 编排器推送：创建或覆盖指定 UUID 的场景（与 catalog 侧 id 对齐） */
+  app.put("/api/worker/scenarios/:id", requireWorkerToken, async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      const name = String(req.body?.name || "").trim();
+      const content = String(req.body?.content ?? "");
+      if (!name) return res.status(400).json({ error: "name 必填" });
+      if (!content.trim()) return res.status(400).json({ error: "content 不能为空" });
+      const now = new Date().toISOString();
+      let meta;
+      const prev = await fs.readFile(scenarioMetaPath(id), "utf8").catch(() => null);
+      if (prev) {
+        const old = JSON.parse(prev);
+        meta = {
+          name,
+          createdAt: old.createdAt || now,
+          updatedAt: now,
+        };
+      } else {
+        meta = { name, createdAt: now, updatedAt: now };
+      }
+      await migrateLegacyScenarioIfNeeded(id);
+      await fs.mkdir(scenarioDir(id), { recursive: true });
+      await fs.writeFile(scenarioXmlPath(id), content, "utf8");
+      await fs.writeFile(scenarioMetaPath(id), JSON.stringify(meta, null, 2), "utf8");
+      res.json({ id, ...meta, content });
+    } catch (e) {
+      res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.post(
+    "/api/worker/scenarios/:id/media",
+    requireWorkerToken,
+    mediaUpload.single("file"),
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+        const file = req.file;
+        if (!file?.buffer?.length) return res.status(400).json({ error: "file 必填" });
+        const safe = path.basename(String(file.originalname || "file"));
+        if (!isSafeMediaFilename(safe)) {
+          return res.status(400).json({ error: "非法文件名或扩展名" });
+        }
+        await migrateLegacyScenarioIfNeeded(id);
+        try {
+          await fs.access(scenarioMetaPath(id));
+        } catch {
+          return res.status(404).json({ error: "场景不存在" });
+        }
+        const dest = path.join(scenarioDir(id), safe);
+        await fs.writeFile(dest, file.buffer);
+        res.status(201).json({ name: safe, size: file.size });
+      } catch (e) {
+        res.status(500).json({ error: String(e?.message || e) });
+      }
+    },
+  );
+
+  /** 按固定 UUID 写入 CSV，便于与 catalog 的 csvId 一致 */
+  app.put(
+    "/api/worker/csvs/:id",
+    requireWorkerToken,
+    csvUpload.single("file"),
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+        const file = req.file;
+        if (!file || !file.buffer?.length) {
+          return res.status(400).json({ error: "file 必填" });
+        }
+        const name = String(req.body?.name || file.originalname || "").trim();
+        if (!name) return res.status(400).json({ error: "name 必填" });
+        const now = new Date().toISOString();
+        const prev = await fs.readFile(csvMetaPath(id), "utf8").catch(() => null);
+        const meta = prev
+          ? {
+              ...JSON.parse(prev),
+              name,
+              size: file.size,
+              updatedAt: now,
+            }
+          : {
+              name,
+              size: file.size,
+              createdAt: now,
+              updatedAt: now,
+            };
+        await fs.writeFile(csvPath(id), file.buffer);
+        await fs.writeFile(csvMetaPath(id), JSON.stringify(meta, null, 2), "utf8");
+        res.json({ id, ...meta });
+      } catch (e) {
+        res.status(500).json({ error: String(e?.message || e) });
+      }
+    },
+  );
 
   app.get("/api/runs/active", (_req, res) => {
     if (activeRunId && runs.has(activeRunId)) {
