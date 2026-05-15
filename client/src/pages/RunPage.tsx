@@ -499,7 +499,11 @@ export default function RunPage() {
   );
 
   const workerOptions = useMemo(
-    () => orchWorkers.map((w) => ({ value: w.id, label: `${w.name} (${w.id})` })),
+    () =>
+      orchWorkers.map((w) => ({
+        value: w.id,
+        label: w.name?.trim() ? w.name.trim() : "（未命名）",
+      })),
     [orchWorkers],
   );
 
