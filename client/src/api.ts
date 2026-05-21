@@ -132,6 +132,30 @@ export async function fetchCsvs(q?: string): Promise<CsvMeta[]> {
   return JSON.parse(text) as CsvMeta[];
 }
 
+function parseApiErrorBody(text: string, status: number): string {
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("{")) {
+    try {
+      const j = JSON.parse(trimmed) as { error?: string };
+      if (j?.error) return j.error;
+    } catch {
+      /* ignore */
+    }
+  }
+  if (trimmed.startsWith("<")) {
+    if (/Internal Server Error/i.test(trimmed)) {
+      return "上传失败（服务器内部错误）。常见原因：文件超过大小上限、文件类型不被接受，或目录服务异常；请查看容器日志。";
+    }
+    const pre = trimmed.match(/<pre[^>]*>([\s\S]*?)<\/pre>/i);
+    if (pre?.[1]) {
+      const plain = pre[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (plain && !/^Internal Server Error$/i.test(plain)) return plain.slice(0, 400);
+    }
+    return `上传失败（HTTP ${status}）`;
+  }
+  return text.slice(0, 400) || `HTTP ${status}`;
+}
+
 export async function uploadCsv(file: File, name?: string): Promise<CsvMeta> {
   const fd = new FormData();
   fd.append("file", file);
@@ -140,8 +164,9 @@ export async function uploadCsv(file: File, name?: string): Promise<CsvMeta> {
     method: "POST",
     body: fd,
   });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  const text = await res.text();
+  if (!res.ok) throw new Error(parseApiErrorBody(text, res.status));
+  return JSON.parse(text) as CsvMeta;
 }
 
 export async function deleteCsv(id: string): Promise<void> {

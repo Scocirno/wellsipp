@@ -648,6 +648,46 @@ async function listScenarios(q) {
   return out;
 }
 
+/** Multer / 上传校验错误 → JSON，避免生产环境只返回 HTML Internal Server Error */
+function handleUploadErrors(err, req, res, next) {
+  if (!err) return next();
+  if (err instanceof multer.MulterError) {
+    const isMedia = String(req.path || "").includes("/media");
+    const maxBytes = isMedia ? MEDIA_MAX_BYTES : CSV_MAX_BYTES;
+    const label = isMedia ? "媒体" : "CSV";
+    if (err.code === "LIMIT_FILE_SIZE") {
+      const maxMb = Math.max(1, Math.round(maxBytes / 1024 / 1024));
+      return res.status(413).json({
+        error: `${label} 文件过大，请控制在约 ${maxMb}MB 以内（可用 ${isMedia ? "MEDIA_MAX_BYTES" : "CSV_MAX_BYTES"} 调整上限）`,
+      });
+    }
+    return res.status(400).json({ error: err.message || "上传失败" });
+  }
+  const msg = String(err?.message || err);
+  if (msg.includes("仅支持")) {
+    return res.status(400).json({ error: msg });
+  }
+  next(err);
+}
+
+function csvFileFilter(_req, file, cb) {
+  const original = String(file.originalname || "").toLowerCase();
+  const mime = String(file.mimetype || "").toLowerCase();
+  if (original.endsWith(".csv")) {
+    cb(null, true);
+    return;
+  }
+  if (
+    mime.includes("csv") ||
+    mime.includes("excel") ||
+    mime.includes("spreadsheet")
+  ) {
+    cb(null, true);
+    return;
+  }
+  cb(new Error("仅支持 CSV 文件（请使用 .csv 扩展名）"));
+}
+
 async function listCsvs(q) {
   let entries = [];
   try {
@@ -684,15 +724,7 @@ async function main() {
   const csvUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: CSV_MAX_BYTES },
-    fileFilter: (_req, file, cb) => {
-      const original = String(file.originalname || "").toLowerCase();
-      const mime = String(file.mimetype || "").toLowerCase();
-      if (original.endsWith(".csv") || mime.includes("csv")) {
-        cb(null, true);
-      } else {
-        cb(new Error("仅支持 CSV 文件"));
-      }
-    },
+    fileFilter: csvFileFilter,
   });
   const mediaUpload = multer({
     storage: multer.memoryStorage(),
@@ -1383,6 +1415,13 @@ async function main() {
       });
       ws.on("close", () => rec.subscribers.delete(ws));
     });
+  });
+
+  app.use(handleUploadErrors);
+  app.use((err, req, res, _next) => {
+    if (res.headersSent) return;
+    console.error("[wellsipp]", req.method, req.path, err);
+    res.status(500).json({ error: String(err?.message || err) || "服务器内部错误" });
   });
 
   app.use(express.static(PUBLIC_DIR, { index: false }));

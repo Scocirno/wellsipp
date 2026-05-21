@@ -7,7 +7,7 @@ import fsPromises from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
-import { createProxyMiddleware } from "http-proxy-middleware";
+import { createProxyMiddleware, fixRequestBody } from "http-proxy-middleware";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -442,22 +442,32 @@ async function main() {
     }
   });
 
-  app.use(
-    "/api/scenarios",
+  /** express.json 会消费 body；代理 JSON/urlencoded 到 catalog 时必须重写请求体；multipart 须原样透传 */
+  const catalogProxyReq = (proxyReq, req) => {
+    const ct = String(req.headers["content-type"] || "");
+    if (ct.includes("multipart/form-data")) return;
+    fixRequestBody(proxyReq, req);
+  };
+
+  const catalogProxy = (apiPrefix) =>
     createProxyMiddleware({
       target: CATALOG_BASE_URL,
       changeOrigin: true,
-      pathRewrite: restoreMountedApiPrefix("/api/scenarios"),
-    }),
-  );
-  app.use(
-    "/api/csvs",
-    createProxyMiddleware({
-      target: CATALOG_BASE_URL,
-      changeOrigin: true,
-      pathRewrite: restoreMountedApiPrefix("/api/csvs"),
-    }),
-  );
+      pathRewrite: restoreMountedApiPrefix(apiPrefix),
+      on: {
+        proxyReq: catalogProxyReq,
+        error: (err, req, res) => {
+          if (!res || typeof res.writeHead !== "function" || res.headersSent) return;
+          const msg = `目录服务（${CATALOG_BASE_URL}）不可用：${err?.message || err}`;
+          console.error("[orchestrator] catalog proxy", req?.method, req?.url, err);
+          res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: msg }));
+        },
+      },
+    });
+
+  app.use("/api/scenarios", catalogProxy("/api/scenarios"));
+  app.use("/api/csvs", catalogProxy("/api/csvs"));
 
   app.post("/api/campaigns", async (req, res) => {
     try {

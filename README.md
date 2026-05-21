@@ -42,7 +42,7 @@ Linux + SIPp 3.7（或兼容）镜像上加 Web 控制台：管 XML 场景、UAC
 2. 打开运行页，先选择 XML 脚本，再在「CSV 参数文件（可选）」选择对应 CSV。
 3. 点击启动后，可在实时日志第一行命令里看到 `-inf /.../xxx.csv`。
 
-建议 CSV 文件大小不超过 5MB（可用 `CSV_MAX_BYTES` 环境变量调整）。
+建议 CSV 文件大小不超过 5MB（可用 `CSV_MAX_BYTES` 环境变量调整）。超过上限或扩展名不是 `.csv` 时，接口会返回 JSON 错误说明（编排器代理后前端可直接显示），而不再是 HTML 的 `Internal Server Error`。
 
 ## 场景内媒体文件（wav / pcap）
 
