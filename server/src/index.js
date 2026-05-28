@@ -11,6 +11,7 @@ import { createServer } from "http";
 import { randomUUID } from "crypto";
 import { fileURLToPath } from "url";
 import multer from "multer";
+import archiver from "archiver";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +57,7 @@ const MAX_HISTORY_LINES = 2500;
  *   sippPid: number | null,
  *   reportJsonPath: string | null,
  *   reportHtmlPath: string | null,
+ *   sippKeys: Record<string, string> | null,
  * }} RunRecord
  */
 
@@ -93,6 +95,281 @@ function isSafeMediaFilename(name) {
   if (base === SCENARIO_XML || base === SCENARIO_META) return false;
   if (!MEDIA_EXT_RE.test(base)) return false;
   return /^[a-zA-Z0-9_.-]+$/.test(base);
+}
+
+function isSafeWavFilename(name) {
+  const base = path.basename(String(name || ""));
+  if (!base || base !== String(name) || base.includes("..")) return false;
+  if (!/\.wav$/i.test(base)) return false;
+  return /^[a-zA-Z0-9_.-]+$/.test(base);
+}
+
+/** 快速模式 UAC：-key 顺序与平台约定 */
+const SIPP_KEYS_UAC_ORDER = [
+  "caller_user",
+  "caller_domain",
+  "callee_user",
+  "callee_domain",
+  "play_wav",
+  "call_min_ms",
+  "call_max_ms",
+];
+
+/** 快速模式 UAS：-key 顺序与平台约定 */
+const SIPP_KEYS_UAS_ORDER = [
+  "ring_min_ms",
+  "ring_max_ms",
+  "answer_min_ms",
+  "answer_max_ms",
+  "ring_wav",
+  "answer_wav",
+];
+
+const RTP_CODEC_PCMU = "0,PCMU/8000";
+const RTP_CODEC_PCMA = "8,PCMA/8000";
+const ALLOWED_RTP_CODECS = new Set([RTP_CODEC_PCMU, RTP_CODEC_PCMA]);
+const DEFAULT_RTP_CODEC = RTP_CODEC_PCMA;
+
+/** 仅用于校验与派生，不作为独立 -key 传给 SIPp */
+const SIPP_KEYS_UAC_EXTRA = new Set(["play_wav_loop", "play_wav_codec"]);
+const SIPP_KEYS_UAS_EXTRA = new Set([
+  "answer_wav_loop",
+  "ring_wav_loop",
+  "ring_wav_codec",
+  "answer_wav_codec",
+]);
+
+const SIPP_KEYS_UAC_REQUIRED = new Set([
+  "caller_user",
+  "callee_user",
+  "play_wav",
+  "call_min_ms",
+  "call_max_ms",
+]);
+const SIPP_KEYS_UAS_REQUIRED = new Set([
+  "ring_min_ms",
+  "ring_max_ms",
+  "answer_min_ms",
+  "answer_max_ms",
+  "ring_wav",
+  "answer_wav",
+]);
+
+/**
+ * @param {unknown} raw
+ * @returns {Record<string, string>}
+ */
+function parseSippKeysBody(raw) {
+  if (raw == null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("sippKeys 必须是对象");
+  }
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined || v === null) continue;
+    out[String(k)] = String(v).trim();
+  }
+  return out;
+}
+
+/**
+ * @param {"uac"|"uas"} mode
+ * @param {Record<string, string>} keys
+ * @param {string} scenarioCwd
+ * @returns {Promise<Record<string, string>>}
+ */
+async function validateSippKeys(mode, keys, scenarioCwd) {
+  if (!keys || !Object.keys(keys).length) return {};
+
+  const allowed =
+    mode === "uas"
+      ? new Set([...SIPP_KEYS_UAS_ORDER, ...SIPP_KEYS_UAS_EXTRA])
+      : new Set([...SIPP_KEYS_UAC_ORDER, ...SIPP_KEYS_UAC_EXTRA]);
+  const required =
+    mode === "uas" ? SIPP_KEYS_UAS_REQUIRED : SIPP_KEYS_UAC_REQUIRED;
+
+  for (const k of Object.keys(keys)) {
+    if (!allowed.has(k)) {
+      throw new Error(`sippKeys 含非法字段: ${k}`);
+    }
+  }
+
+  for (const k of required) {
+    const v = keys[k];
+    if (v === undefined || v === "") {
+      throw new Error(`sippKeys.${k} 必填`);
+    }
+  }
+
+  if (mode === "uac") {
+    const callMin = Number(keys.call_min_ms);
+    const callMax = Number(keys.call_max_ms);
+    for (const [label, n] of [
+      ["call_min_ms", callMin],
+      ["call_max_ms", callMax],
+    ]) {
+      if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) {
+        throw new Error(`${label} 必须为非负整数（毫秒）`);
+      }
+    }
+    if (callMax < callMin) {
+      throw new Error("call_max_ms 不能小于 call_min_ms");
+    }
+    validateRtpLoopKey(keys, "play_wav_loop");
+    validateRtpCodecKey(keys, "play_wav_codec");
+    for (const wavKey of ["play_wav"]) {
+      const name = keys[wavKey];
+      if (!isSafeWavFilename(name)) {
+        throw new Error(`${wavKey} 必须是安全的 .wav 文件名`);
+      }
+      try {
+        await fs.access(path.join(scenarioCwd, name));
+      } catch {
+        throw new Error(`场景目录中不存在音频文件: ${name}`);
+      }
+    }
+  } else {
+    const ringMin = Number(keys.ring_min_ms);
+    const ringMax = Number(keys.ring_max_ms);
+    const ansMin = Number(keys.answer_min_ms);
+    const ansMax = Number(keys.answer_max_ms);
+    for (const [label, n] of [
+      ["ring_min_ms", ringMin],
+      ["ring_max_ms", ringMax],
+      ["answer_min_ms", ansMin],
+      ["answer_max_ms", ansMax],
+    ]) {
+      if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) {
+        throw new Error(`${label} 必须为非负整数（毫秒）`);
+      }
+    }
+    if (ringMax < ringMin) {
+      throw new Error("ring_max_ms 不能小于 ring_min_ms");
+    }
+    if (ansMax < ansMin) {
+      throw new Error("answer_max_ms 不能小于 answer_min_ms");
+    }
+    validateRtpLoopKey(keys, "answer_wav_loop");
+    validateRtpLoopKey(keys, "ring_wav_loop");
+    validateRtpCodecKey(keys, "ring_wav_codec");
+    validateRtpCodecKey(keys, "answer_wav_codec");
+    for (const wavKey of ["ring_wav", "answer_wav"]) {
+      const name = keys[wavKey];
+      if (!isSafeWavFilename(name)) {
+        throw new Error(`${wavKey} 必须是安全的 .wav 文件名`);
+      }
+      try {
+        await fs.access(path.join(scenarioCwd, name));
+      } catch {
+        throw new Error(`场景目录中不存在音频文件: ${name}`);
+      }
+    }
+  }
+
+  return keys;
+}
+
+/**
+ * @param {string[]} argv
+ * @param {Record<string, string>} sippKeys
+ * @param {readonly string[]} order
+ */
+function appendSippKeysToArgv(argv, sippKeys, order) {
+  for (const k of order) {
+    const v = sippKeys[k];
+    if (v === undefined || v === "") continue;
+    argv.push("-key", k, v);
+  }
+}
+
+/**
+ * @param {Record<string, string>} keys
+ * @param {string} loopKey
+ */
+function validateRtpLoopKey(keys, loopKey) {
+  const raw = keys[loopKey];
+  if (raw === undefined || raw === "") return;
+  const n = Number(raw);
+  if (n === -1) return;
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    throw new Error(`${loopKey} 必须为 -1 或大于等于 1 的整数`);
+  }
+}
+
+/**
+ * @param {Record<string, string>} keys
+ * @param {string} loopKey
+ * @returns {number}
+ */
+function resolveRtpLoopCount(keys, loopKey) {
+  const raw = keys[loopKey];
+  if (raw === undefined || raw === "") return 1;
+  const n = Number(raw);
+  return n === -1 ? -1 : n;
+}
+
+/**
+ * @param {Record<string, string>} keys
+ * @param {string} codecKey
+ */
+function validateRtpCodecKey(keys, codecKey) {
+  const raw = keys[codecKey];
+  if (raw === undefined || raw === "") return;
+  if (!ALLOWED_RTP_CODECS.has(raw)) {
+    throw new Error(
+      `${codecKey} 必须为 ${RTP_CODEC_PCMU} 或 ${RTP_CODEC_PCMA}`,
+    );
+  }
+}
+
+/**
+ * @param {Record<string, string>} keys
+ * @param {string} codecKey
+ * @returns {string}
+ */
+function resolveRtpCodec(keys, codecKey) {
+  const raw = keys[codecKey];
+  if (raw === undefined || raw === "") return DEFAULT_RTP_CODEC;
+  return raw;
+}
+
+/**
+ * SIPp 的 rtp_stream 在预缓存阶段不会展开路径内的 [$play_wav] 等片段；
+ * 须用单个 -key 传入完整参数字符串（见 SIPp PR #330）。
+ * @param {"uac"|"uas"} mode
+ * @param {Record<string, string>} sippKeys
+ * @returns {Record<string, string>}
+ */
+function withRtpStreamDerivedKeys(mode, sippKeys) {
+  if (!sippKeys || !Object.keys(sippKeys).length) return sippKeys || {};
+  const out = { ...sippKeys };
+  if (mode === "uac" && out.play_wav) {
+    const loop = resolveRtpLoopCount(out, "play_wav_loop");
+    const codec = resolveRtpCodec(out, "play_wav_codec");
+    out.play_wav_rtp = `./${out.play_wav},${loop},${codec}`;
+    delete out.play_wav_loop;
+    delete out.play_wav_codec;
+  }
+  if (mode === "uas" && out.ring_wav) {
+    // 振铃阶段通常需循环播放直至 200 OK，默认 -1（无限循环）
+    const ringLoop =
+      out.ring_wav_loop !== undefined && out.ring_wav_loop !== ""
+        ? resolveRtpLoopCount(out, "ring_wav_loop")
+        : -1;
+    const codec = resolveRtpCodec(out, "ring_wav_codec");
+    out.ring_wav_rtp = `./${out.ring_wav},${ringLoop},${codec}`;
+    delete out.ring_wav_loop;
+    delete out.ring_wav_codec;
+  }
+  if (mode === "uas" && out.answer_wav) {
+    const loop = resolveRtpLoopCount(out, "answer_wav_loop");
+    const codec = resolveRtpCodec(out, "answer_wav_codec");
+    out.answer_wav_rtp = `./${out.answer_wav},${loop},${codec}`;
+    delete out.answer_wav_loop;
+    delete out.answer_wav_codec;
+  }
+  return out;
 }
 
 /**
@@ -422,6 +699,9 @@ async function writeRunReport(runId, rec, exitCode, exitSignal) {
     startedAt: rec.startedAt,
     endedAt,
     argv: rec.argv,
+    ...(rec.sippKeys && Object.keys(rec.sippKeys).length
+      ? { sippKeys: rec.sippKeys }
+      : {}),
     exit: { code: exitCode ?? null, signal: exitSignal ?? null },
     artifacts: {
       statCsv: path.basename(statPath),
@@ -501,13 +781,35 @@ function resolveSippBindIp() {
  * UAC: sipp -sf scenario.xml ...（cwd 为场景目录，便于 XML 内 ./xxx.pcap）
  * UAS: 同上
  */
-function buildSippArgv({ mode, uac, csvAbsPath, localPort, trace, statCsvAbs }) {
+function buildSippArgv({
+  mode,
+  uac,
+  csvAbsPath,
+  localPort,
+  trace,
+  statCsvAbs,
+  sippKeys,
+}) {
   const argv = [SIPP_BIN];
   const bindIp = resolveSippBindIp();
   if (bindIp) {
     argv.push("-i", bindIp);
   }
   argv.push("-sf", SCENARIO_XML);
+  if (sippKeys && Object.keys(sippKeys).length) {
+    const order = mode === "uas" ? SIPP_KEYS_UAS_ORDER : SIPP_KEYS_UAC_ORDER;
+    const keysForArgv = withRtpStreamDerivedKeys(mode, sippKeys);
+    appendSippKeysToArgv(argv, keysForArgv, order);
+    if (keysForArgv.play_wav_rtp) {
+      argv.push("-key", "play_wav_rtp", keysForArgv.play_wav_rtp);
+    }
+    if (keysForArgv.ring_wav_rtp) {
+      argv.push("-key", "ring_wav_rtp", keysForArgv.ring_wav_rtp);
+    }
+    if (keysForArgv.answer_wav_rtp) {
+      argv.push("-key", "answer_wav_rtp", keysForArgv.answer_wav_rtp);
+    }
+  }
   if (trace && statCsvAbs) {
     argv.push(
       "-nostdin",
@@ -849,6 +1151,56 @@ async function main() {
       res.status(204).end();
     } catch (e) {
       res.status(500).json({ error: String(e?.message || e) });
+    }
+  });
+
+  app.get("/api/scenarios/:id/download", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!isUuid(id)) return res.status(400).json({ error: "非法 id" });
+      await migrateLegacyScenarioIfNeeded(id);
+      const metaRaw = await fs.readFile(scenarioMetaPath(id), "utf8").catch(() => null);
+      if (!metaRaw) return res.status(404).json({ error: "场景不存在" });
+      const meta = JSON.parse(metaRaw);
+      const xmlPath = scenarioXmlPath(id);
+      try {
+        await fs.access(xmlPath);
+      } catch {
+        return res.status(404).json({ error: "场景不存在" });
+      }
+
+      const zipName = `${String(meta.name || id)}.zip`;
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+      );
+
+      const archive = archiver("zip", { zlib: { level: 9 } });
+      archive.on("error", (err) => {
+        console.error("[scenarios/download]", id, err);
+        if (!res.headersSent) {
+          res.status(500).json({ error: String(err?.message || err) });
+        } else {
+          res.destroy(err);
+        }
+      });
+      archive.pipe(res);
+      archive.file(xmlPath, { name: SCENARIO_XML });
+
+      const dir = scenarioDir(id);
+      const names = await fs.readdir(dir);
+      for (const n of names) {
+        if (n === SCENARIO_XML || n === SCENARIO_META) continue;
+        if (!isSafeMediaFilename(n)) continue;
+        const fp = path.join(dir, n);
+        const st = await fs.stat(fp);
+        if (st.isFile()) archive.file(fp, { name: n });
+      }
+
+      await archive.finalize();
+    } catch (e) {
+      if (!res.headersSent) res.status(500).json({ error: String(e?.message || e) });
     }
   });
 
@@ -1257,6 +1609,16 @@ async function main() {
       const scenarioXmlAbs = await resolveScenarioXmlAbs(scenarioId);
       const scenarioCwd = path.dirname(scenarioXmlAbs);
 
+      let sippKeys = {};
+      if (req.body?.sippKeys != null) {
+        try {
+          const parsed = parseSippKeysBody(req.body.sippKeys);
+          sippKeys = await validateSippKeys(mode, parsed, scenarioCwd);
+        } catch (e) {
+          return res.status(400).json({ error: String(e?.message || e) });
+        }
+      }
+
       const runId = randomUUID();
       const trace = sippTraceEnabled();
       const statCsvAbs = trace ? path.resolve(statCsvPathForRun(scenarioCwd, runId)) : null;
@@ -1268,6 +1630,7 @@ async function main() {
         localPort,
         trace,
         statCsvAbs,
+        sippKeys,
       });
       const argv = argvFull.slice(1);
 
@@ -1292,6 +1655,7 @@ async function main() {
         sippPid: null,
         reportJsonPath: null,
         reportHtmlPath: null,
+        sippKeys: Object.keys(sippKeys).length ? sippKeys : null,
       };
       runs.set(runId, rec);
       activeRunId = runId;

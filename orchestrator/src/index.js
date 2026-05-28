@@ -500,12 +500,19 @@ async function main() {
         if (!uac.target) return res.status(400).json({ error: "UAC 需要 target" });
       }
 
+      const sippKeysRaw = req.body?.sippKeys;
       const startBody = {
         scenarioId,
         mode,
         ...(csvId ? { csvId } : {}),
         ...(localPort != null ? { localPort } : {}),
         ...(mode === "uac" ? { uac } : {}),
+        ...(sippKeysRaw != null &&
+        typeof sippKeysRaw === "object" &&
+        !Array.isArray(sippKeysRaw) &&
+        Object.keys(sippKeysRaw).length
+          ? { sippKeys: sippKeysRaw }
+          : {}),
       };
 
       const campaignId = randomUUID();

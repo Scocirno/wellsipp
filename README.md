@@ -4,10 +4,14 @@ Linux + SIPp 3.7（或兼容）镜像上加 Web 控制台：管 XML 场景、UAC
 
 ## 功能说明
 
-- **脚本** `/scenarios`：CRUD 场景；主文件 `scenario.xml`；同目录可传 `.wav`/`.pcap`/`.pcapng`；CodeMirror。脚本管理页提供 **「上传脚本」**：先填写场景名称、选择单个 `.xml`（仅扩展名校验 + 与编辑器相同的粗略 XML 校验、自动去掉 UTF-8 BOM），若与已有名称仅英文大小写或首尾空格意义下重复会先二次确认；创建成功后与「新建」一致，可继续在弹窗内编辑 XML 并上传媒体。单文件建议不超过约 8MB（与接口 JSON 体积限制一致）。
+- **脚本** `/scenarios`：CRUD 场景；主文件 `scenario.xml`；同目录可传 `.wav`/`.pcap`/`.pcapng`；CodeMirror。列表每行支持 **「下载脚本」**：`GET /api/scenarios/:id/download` 流式返回 `{场景名称}.zip`，ZIP 根目录为扁平结构（`scenario.xml` + 同场景媒体），解压后即可作为 SIPp 工作目录。脚本管理页提供 **「上传脚本」**：先填写场景名称、选择单个 `.xml`（仅扩展名校验 + 与编辑器相同的粗略 XML 校验、自动去掉 UTF-8 BOM），若与已有名称仅英文大小写或首尾空格意义下重复会先二次确认；创建成功后与「新建」一致，可继续在弹窗内编辑 XML 并上传媒体。单文件建议不超过约 8MB（与接口 JSON 体积限制一致）。
 - **运行** `/run`：
-  - **UAC**：对端、`-m`、速率（每 X 秒 Y 次 → `-r≈Y/X`）、`-l`、可选 `-inf`、可选 `-p`。
-  - **UAS**：选场景；cwd=场景目录；`-sf scenario.xml`。
+  - **快速模式** / **高级模式**（顶层 Tabs）：快速模式面向不熟悉 SIPp XML 的用户，不选脚本；高级模式与原先一致，自选场景。
+  - **快速模式 — 场景名（精确匹配）**：UAC 固定 `simple-uac`，UAS 固定 `simple-uas`。须先在脚本管理 **「上传脚本」** 创建同名场景（内容存为 `scenario.xml`），并在该场景下上传 `.wav`；缺场景时运行页提示并禁用启动。
+  - **快速模式 — 参数注入**：`POST /api/runs`（及编排器 campaign）可带 `sippKeys` 对象，后端校验后转为 SIPp **`-key 名 值`**；XML 内用 `[名]` 引用（见下表）。空字符串的域名类 key 不会出现在命令行。
+  - **UAC（快速）**：主叫/被叫号码与域名、接通后音频及可选循环次数、通话时长范围（毫秒，每通在 ACK 后随机 pause，由 **simple-uac** 内 `assignrand` 等实现），以及目标地址、`-m`/速率/`-l`、可选 CSV 与本地端口（与高级 UAC 相同）。
+  - **UAS（快速）**：振铃/接通时长范围（毫秒，每通呼叫在范围内随机由 **simple-uas.xml** 内 `assignrand` 等实现）、振铃与接通后各选一个 `.wav`、可选本地端口；无 CSV。
+  - **高级模式**：**UAC** — 对端、`-m`、速率（每 X 秒 Y 次 → `-r≈Y/X`）、`-l`、可选 `-inf`、可选 `-p`；**UAS** — 自选场景、可选 CSV/端口。
   - cwd=场景目录 → XML 里 `./文件` 引用媒体。
   - Trace（默认开，`SIPP_TRACE=0` 关）：`-nostdin`、`-trace_screen`、`-trace_msg`、`-trace_stat`、`-stf .../wellsipp-<runId>.csv`、`-fd 1`；WS 增量推 `sip`/`stat`/`metrics`/`line`；screen 日志多进程结束才有实质内容。
   - 报告：`DATA_DIR/reports/<runId>.json|.html`；`GET /api/runs/<runId>/report`、`.html`；`GET /api/runs/<runId>/traces`。
@@ -53,6 +57,106 @@ Linux + SIPp 3.7（或兼容）镜像上加 Web 控制台：管 XML 场景、UAC
 若 SIPp 报错 `Missing mandatory payload_name parameter in rtp_stream action`，说明场景里 `rtp_stream` 使用了逗号分隔参数但缺少第四项。请改为四段形式：`文件名,循环次数,负载类型,负载格式名`，例如 `./audio.wav,-1,8,PCMA/8000`（8=PCMA，0=PCMU，9=G722，18=G729；格式名需与 SDP 一致，如 `PCMU/8000`、`G722/8000`、`iLBC/8000`）。
 
 媒体单文件大小默认上限约 100MB（可用 `MEDIA_MAX_BYTES` 调整）。文件名仅允许字母、数字、`_`、`.`、`-`。
+
+## 快速模式脚本约定（`-key` / `[占位符]`）
+
+上传场景时 **名称必须精确为** `simple-uac` 或 `simple-uas`（区分大小写）。XML 中在需要处使用方括号占位，例如 From/To URI、`play_pcap_audio` 的文件名 `./[play_wav]`。
+
+**simple-uac（UAC）**
+
+| 表单 | `-key` | XML 示例 |
+|------|--------|----------|
+| 主叫号码 | `caller_user` | `sip:[caller_user]@[caller_domain]` |
+| 主叫域名（可空） | `caller_domain` | 可省略 key，XML 内自行处理空域名 |
+| 被叫号码 | `callee_user` | Request-URI / To |
+| 被叫域名（可空） | `callee_domain` | |
+| 接通后音频 | `play_wav` | `rtp_stream` 使用 `[play_wav_rtp]` |
+| 音频循环次数（可选） | `play_wav_loop` | 不单独传给 SIPp；后端派生 `play_wav_rtp` 第二段，默认 `1`，`-1` 为无限循环 |
+| 音频编码（可选） | `play_wav_codec` | 不单独传给 SIPp；派生 `play_wav_rtp` 第三、四段，值为 `0,PCMU/8000` 或 `8,PCMA/8000`，默认 `8,PCMA/8000` |
+| 通话最小时长(ms) | `call_min_ms` | 与 `call_max_ms` 一起供 XML 内 `assignrand` 等做每通随机通话停留 |
+| 通话最大时长(ms) | `call_max_ms` | |
+
+`play_wav_rtp` 由后端根据 `play_wav`、`play_wav_loop` 与 `play_wav_codec` 自动生成 `-key play_wav_rtp`，格式 `./文件名,循环次数,负载类型,负载格式名`（循环次数默认 `1`；编码默认 `8,PCMA/8000`）。
+
+**simple-uac XML 片段（ACK 之后，需自行写入已上传场景的 `scenario.xml`）**
+
+平台不随仓库分发 `simple-uac.xml`；若已上传场景仍无通话时长逻辑，请在 ACK 后增加类似片段（`[$call_min_ms]` / `[$call_max_ms]` 由 `-key` 注入）：
+
+```xml
+<nop>
+  <action>
+    <assignrand assign_to="call_ms" min="[$call_min_ms]" max="[$call_max_ms]" />
+  </action>
+</nop>
+<nop>
+  <action>
+    <exec rtp_stream="[play_wav_rtp]" />
+    <pause milliseconds="[$call_ms]" />
+  </action>
+</nop>
+```
+
+说明：时长由 `pause` 控制，不保证 `rtp_stream` 一定播完（短 pause 可能提前 BYE，长音频可能被截断）。SIPp 中 `rtp_stream` 可能阻塞，若现场行为与预期不符，请按 SIPp 版本调整动作顺序；平台只保证 `-key` 注入正确。
+
+**simple-uas（UAS）**
+
+| 表单 | `-key` | 说明 |
+|------|--------|------|
+| 振铃最小时长(ms) | `ring_min_ms` | 与 `ring_max_ms` 一起供 XML 内 `assignrand` 等做每通随机振铃时长 |
+| 振铃最大时长(ms) | `ring_max_ms` | |
+| 接通最小时长(ms) | `answer_min_ms` | 与 `answer_max_ms` 一起供接通后时长随机 |
+| 接通最大时长(ms) | `answer_max_ms` | |
+| 振铃音频 | `ring_wav` | `rtp_stream` 使用 `[ring_wav_rtp]`（勿写 `./[$ring_wav],...`） |
+| 振铃音频循环次数（可选） | `ring_wav_loop` | 派生 `ring_wav_rtp` 第二段；未填时默认 `-1`（振铃期间循环） |
+| 振铃音频编码（可选） | `ring_wav_codec` | 派生 `ring_wav_rtp` 第三、四段，默认 `8,PCMA/8000` |
+| 接通后音频 | `answer_wav` | `rtp_stream` 使用 `[answer_wav_rtp]`（勿写 `./[$answer_wav],...`） |
+| 接通后音频循环次数（可选） | `answer_wav_loop` | 派生 `answer_wav_rtp` 第二段，默认 `1` |
+| 接通后音频编码（可选） | `answer_wav_codec` | 派生 `answer_wav_rtp` 第三、四段，默认 `8,PCMA/8000` |
+
+`ring_wav_rtp` / `answer_wav_rtp` 由后端根据对应 `*_wav`、`*_wav_loop` 与 `*_wav_codec` 自动生成，格式 `./文件名,循环次数,负载类型,负载格式名`（编码默认 `8,PCMA/8000`）。
+
+**simple-uas XML 片段（振铃与接通后播放，勿在 `rtp_stream` 内拼接 `[$ring_wav]` / `[$answer_wav]`）**
+
+SIPp **不能**在 `<pause distribution="uniform" min="[ring_min_ms]" …/>` 的 `min`/`max` 里使用 `-key`：这些属性在加载 XML 时就必须是数字，否则会报 `is not a floating point number`。应先用 `assignstr`/`todouble` 读入 `[ring_min_ms]`/`[ring_max_ms]`，再用 `sample`（0–1）与算术得到随机毫秒数，最后用 `<pause variable="…"/>`。仓库内 `simple-uas.xml` 已按此实现，上传为 `scenario.xml` 即可。
+
+```xml
+<!-- 183 之后振铃：示例见仓库根目录 simple-uas.xml -->
+<nop>
+  <action>
+    <exec rtp_stream="[ring_wav_rtp]" />
+    <assignstr assign_to="ring_min_str" value="[ring_min_ms]" />
+    <todouble assign_to="1" variable="ring_min_str" />
+    <!-- … sample + 算术 → 变量 3 … -->
+  </action>
+</nop>
+<pause variable="3"/>
+```
+
+接口 `POST /api/runs` 请求体示例（快速 UAC 片段）：
+
+```json
+{
+  "scenarioId": "<simple-uac 的 uuid>",
+  "mode": "uac",
+  "sippKeys": {
+    "caller_user": "1001",
+    "callee_user": "2000",
+    "play_wav": "hold.wav",
+    "play_wav_loop": "3",
+    "call_min_ms": "5000",
+    "call_max_ms": "30000"
+  },
+  "uac": {
+    "target": "192.168.1.10:5060",
+    "maxCalls": 10,
+    "intervalSec": 1,
+    "callsPerInterval": 1,
+    "maxConcurrent": 5
+  }
+}
+```
+
+压测报告 JSON 在存在 `sippKeys` 时会附带该字段，便于核对。
 
 ## 本地开发
 

@@ -180,6 +180,10 @@ export function csvDownloadUrl(id: string): string {
   return `${API_BASE}/api/csvs/${encodeURIComponent(id)}/download`;
 }
 
+export function scenarioDownloadUrl(id: string): string {
+  return `${API_BASE}/api/scenarios/${encodeURIComponent(id)}/download`;
+}
+
 export type ScenarioMediaFile = {
   name: string;
   size: number;
@@ -217,6 +221,8 @@ export type StartRunBody = {
   csvId?: string;
   localPort?: number;
   mode: RunMode;
+  /** 快速模式：SIPp -key 占位符（平台固定字段名） */
+  sippKeys?: Record<string, string>;
   uac?: {
     target: string;
     maxCalls: number;
@@ -267,6 +273,7 @@ export type RunReport = {
   startedAt: string;
   endedAt: string;
   argv: string[];
+  sippKeys?: Record<string, string>;
   exit: { code: number | null; signal: string | null };
   artifacts?: {
     statCsv: string;
