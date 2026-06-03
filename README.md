@@ -1,135 +1,114 @@
 # wellSIPp — SIPp 压测 Web 控制台
 
-Linux + SIPp 3.7（或兼容）镜像上加 Web 控制台：管 XML 场景、UAC/UAS 跑压测、WebSocket 看 SIPp 输出。单容器可用。
+[English](README.en.md) | 中文
 
-## 功能说明
+在 Linux + SIPp 3.7（或兼容版本）之上提供 Web 控制台：管理 XML 场景、以 UAC/UAS 发起压测、通过 WebSocket 实时查看 SIPp 输出。单容器 Docker 即可运行，可选多机编排。
 
-- **脚本** `/scenarios`：CRUD 场景；主文件 `scenario.xml`；同目录可传 `.wav`/`.pcap`/`.pcapng`；CodeMirror。脚本管理页提供 **「上传脚本」**：先填写场景名称、选择单个 `.xml`（仅扩展名校验 + 与编辑器相同的粗略 XML 校验、自动去掉 UTF-8 BOM），若与已有名称仅英文大小写或首尾空格意义下重复会先二次确认；创建成功后与「新建」一致，可继续在弹窗内编辑 XML 并上传媒体。单文件建议不超过约 8MB（与接口 JSON 体积限制一致）。
-- **运行** `/run`：
-  - **UAC**：对端、`-m`、速率（每 X 秒 Y 次 → `-r≈Y/X`）、`-l`、可选 `-inf`、可选 `-p`。
-  - **UAS**：选场景；cwd=场景目录；`-sf scenario.xml`。
-  - cwd=场景目录 → XML 里 `./文件` 引用媒体。
-  - Trace（默认开，`SIPP_TRACE=0` 关）：`-nostdin`、`-trace_screen`、`-trace_msg`、`-trace_stat`、`-stf .../wellsipp-<runId>.csv`、`-fd 1`；WS 增量推 `sip`/`stat`/`metrics`/`line`；screen 日志多进程结束才有实质内容。
-  - 报告：`DATA_DIR/reports/<runId>.json|.html`；`GET /api/runs/<runId>/report`、`.html`；`GET /api/runs/<runId>/traces`。
-  - WS：`/api/runs/<runId>/stream` 发 `{"type":"prefs","receiveSip":true,"receiveStat":false}` 控 sip/stat 推送。
-- **单实例**：同时只一个 SIPp 进程。
+## 架构
 
-## 结构
+```mermaid
+flowchart LR
+  Browser[Browser]
+  Worker[Worker :17080]
+  SIPp[SIPp]
+  Orch[Orchestrator :17180]
+  Catalog[Catalog]
+  W2[Worker 2]
 
-- 前端 `client/`：React + TS + Vite + Ant Design。
-- 后端 `server/`：Express + `ws`。
-- 场景：`DATA_DIR/<uuid>/` → `scenario.xml`、`meta.json`、媒体；旧 `{uuid}.xml` 首次访问迁移。
-- CSV：`CSV_DIR`（默认 `DATA_DIR/csv`），`{uuid}.csv` + meta。
-
-## UAC → CLI
-
-目标=最后位置参数；`-m`；`-l`；`-r` 来自 Y/X（过小会钳制防 0）；`-inf`；`-p`。`SIPP_BIN` 覆盖 `sipp` 路径。
-
-- **目标地址**：作为 SIPp 的最后一个位置参数（如 `192.168.0.10:5060`）。
-- **运行次数**：`-m <maxCalls>`。
-- **最大并发**：`-l <maxConcurrent>`。
-- **每 X 秒发起 Y 次**：先换算平均呼叫速率 `rate = Y / X`（单位：calls/s），再传 `-r <rate>`。若速率过小，会钳制为极小正数以避免 `-r 0`。
-- **CSV 参数文件**：运行页可选 CSV，后端会传入 `-inf <csv>`，供 XML 场景中的变量替换使用。
-- **本地 SIP 端口**：运行页可选端口，后端会传入 `-p <port>`，用于指定本地监听/发送端口。
-
-可通过环境变量 **`SIPP_BIN`** 覆盖可执行文件路径（默认可执行文件名为 `sipp`）。
-
-## CSV 参数文件使用流程
-
-1. 在脚本管理页下半部分「CSV 参数文件」点击上传，上传 `.csv` 文件。
-2. 打开运行页，先选择 XML 脚本，再在「CSV 参数文件（可选）」选择对应 CSV。
-3. 点击启动后，可在实时日志第一行命令里看到 `-inf /.../xxx.csv`。
-
-建议 CSV 文件大小不超过 5MB（可用 `CSV_MAX_BYTES` 环境变量调整）。
-
-## 场景内媒体文件（wav / pcap）
-
-1. 在脚本管理页创建或打开场景，保存后可在弹窗下半部分上传多个媒体文件。
-2. 在 XML 中使用相对路径引用，例如 `./audio.wav`、`./rtp.pcap`（与 `scenario.xml` 同级）。
-3. 运行 SIPp 时进程工作目录为该场景目录，`-sf scenario.xml`，便于 `play_pcap_audio`、`rtp_stream` 等按相对路径加载。
-
-若 SIPp 报错 `Missing mandatory payload_name parameter in rtp_stream action`，说明场景里 `rtp_stream` 使用了逗号分隔参数但缺少第四项。请改为四段形式：`文件名,循环次数,负载类型,负载格式名`，例如 `./audio.wav,-1,8,PCMA/8000`（8=PCMA，0=PCMU，9=G722，18=G729；格式名需与 SDP 一致，如 `PCMU/8000`、`G722/8000`、`iLBC/8000`）。
-
-媒体单文件大小默认上限约 100MB（可用 `MEDIA_MAX_BYTES` 调整）。文件名仅允许字母、数字、`_`、`.`、`-`。
-
-## 本地开发
-
-Node 20+。
-
-```bash
-cd server && npm install
-set DATA_DIR=..\data\scenarios
-set PUBLIC_DIR=..\client\dist
-npm run start
+  Browser -->|单实例模式| Worker
+  Worker --> SIPp
+  Browser -->|编排器模式| Orch
+  Orch --> Catalog
+  Orch --> Worker
+  Orch --> W2
+  W2 --> SIPp
 ```
 
-```bash
-cd client && npm install && npm run dev
-```
+- **单实例**：浏览器直连 Worker（默认 `17080`），本机起 SIPp。
+- **编排器（可选）**：浏览器连 Orchestrator（默认 `17180`），从 Catalog 同步场景，向多台 Worker 下发压测。详见 [docs/orchestrator.md](docs/orchestrator.md)。
 
-Vite 代理 `/api`、WS → `127.0.0.1:17080`；先起后端再 `http://localhost:5173`。无 SIPp 时 UI/接口仍可测。
+## 功能一览
 
-将 `YOUR_SIPP_IMAGE:tag` 替换为你已有的、已包含 `sipp` 且可在 `PATH` 中调用的镜像：
+- **脚本管理**：上传/编辑 XML 场景，附带 `.wav` / `.pcap` 媒体，支持 ZIP 下载。
+- **快速模式**：无需手写 XML，填表单即可 UAC/UAS 压测（需预置 `simple-uac` / `simple-uas` 场景）。
+- **高级模式**：自选任意场景，配置目标地址、速率、并发、CSV、本地端口。
+- **实时日志**：WebSocket 推送 SIP 信令、统计与 SIPp 输出。
+- **压测报告**：JSON / HTML 报告，含 trace 文件下载。
+- **多机编排**：可选 Orchestrator 向多台 Worker 同步场景并并行压测。
 
-```bash
-docker build -t wellsipp:latest --build-arg BASE_IMAGE=YOUR_SIPP_IMAGE:tag .
-docker run --rm --network host -v wellsipp-data:/data/scenarios wellsipp:latest
-```
+## Quick Start（Docker）
 
-浏览器 `http://localhost:17080`。compose 默认 `debian:bookworm-slim` **无 SIPp** → `set BASE_IMAGE=...` 再 build。`network_mode: host`；卷 `wellsipp-scenarios` → `/data/scenarios`。
+默认 `docker-compose.yml` 的基础镜像 **不含 SIPp**，仅用于验证 Web 界面。真实压测须指定已安装 SIPp 的镜像。
 
-### 使用 docker-compose
+**PowerShell（Windows）**
 
-默认 `BASE_IMAGE` 为 `debian:bookworm-slim`（**不含 SIPp**，仅便于验证 Web 与打包流程）。接入真实镜像：
-
-```bash
-set BASE_IMAGE=YOUR_SIPP_IMAGE:tag
+```powershell
+$env:BASE_IMAGE = "YOUR_SIPP_IMAGE:tag"
 docker compose build
 docker compose up
 ```
 
-当前 `docker-compose.yml` 已配置 `network_mode: host`，无需 `ports` 映射。  
-数据持久化：命名卷 `wellsipp-scenarios` 挂载到 `/data/scenarios`。
+**bash（Linux / macOS）**
 
-### 基础镜像为 Alpine 时
-
-若 `BASE_IMAGE` 为 Alpine 系且 `apt-get` 不可用，请自行修改 `Dockerfile` 中安装 Node 与 curl 的包管理段落，例如：
-
-```dockerfile
-RUN apk add --no-cache nodejs npm curl
+```bash
+export BASE_IMAGE=YOUR_SIPP_IMAGE:tag
+docker compose build
+docker compose up
 ```
 
-并删除基于 `apt-get` 的 `RUN` 块，避免构建失败。
+浏览器打开 `http://<宿主机>:17080`。
 
-### 健康检查
+启用编排器（可选）：
 
-镜像内置 `HEALTHCHECK`：`GET http://127.0.0.1:17080/api/health`。
+```powershell
+# PowerShell
+$env:ENABLE_ORCHESTRATOR = "1"
+docker compose up
+```
 
-## 环境变量
+```bash
+# bash
+export ENABLE_ORCHESTRATOR=1
+docker compose up
+```
 
-| 变量 | 说明 | 默认 |
-|------|------|------|
-| `PORT` | HTTP 监听端口 | `17080` |
-| `DATA_DIR` | 场景 XML 存储目录 | `./data/scenarios`（代码默认）；镜像内 `/data/scenarios` |
-| `CSV_DIR` | CSV 存储目录 | `DATA_DIR/csv` |
-| `CSV_MAX_BYTES` | CSV 上传大小上限（字节） | `5242880`（5MB） |
-| `MEDIA_MAX_BYTES` | 场景内 wav/pcap 单文件上传上限（字节） | `104857600`（100MB） |
-| `PUBLIC_DIR` | 前端静态资源目录 | `server/public`（相对构建产物） |
-| `SIPP_BIN` | SIPp 可执行文件 | `sipp` |
-| `SIPP_LOCAL_IP` | 传给 SIPp 的 `-i` 本地 IP（点分十进制）。在容器内主机名无法 DNS 解析时**必须**设置或依赖服务端自动探测的首个非回环 IPv4，否则 UAS 可能因 `getaddrinfo` 失败立即退出（255） | 未设置时自动取首个非 `internal` 的 IPv4；无可用地址则不传 `-i` |
-| `SIPP_TRACE` | 设为 `0` 时关闭自动 trace（无统计 CSV / 信令文件 tail，仅生成精简报告） | 默认开启 trace |
+编排器 UI：`http://<宿主机>:17180`。
 
-## 合规与安全
+## 首次压测（3 步）
+
+1. **上传示例脚本**：脚本管理 → 上传脚本 → 名称填 `simple-uac`，选择 [examples/simple-uac.xml](examples/simple-uac.xml)。
+2. **上传音频**：在该场景下上传 `.wav`（如 `hold.wav`）。
+3. **运行**：运行页 → 快速模式 → UAC → 填写目标地址（如 `192.168.1.10:5060`）→ 启动。
+
+完整图文流程见 [docs/quick-start.md](docs/quick-start.md)。
+
+## 文档
+
+| 文档 | 说明 |
+|------|------|
+| [docs/quick-start.md](docs/quick-start.md) | 5 分钟端到端上手 |
+| [docs/quick-mode.md](docs/quick-mode.md) | 快速模式 `-key` / 占位符约定 |
+| [docs/scenarios.md](docs/scenarios.md) | 脚本管理、CSV、媒体、UAC CLI 映射 |
+| [docs/orchestrator.md](docs/orchestrator.md) | 多机编排部署与使用 |
+| [docs/configuration.md](docs/configuration.md) | 环境变量完整说明 |
+| [docs/development.md](docs/development.md) | 本地开发（Node + Vite） |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | 常见问题与排障 |
+| [examples/README.md](examples/README.md) | 示例脚本说明 |
+
+## 常见问题
+
+| 问题 | 说明 |
+|------|------|
+| Docker 启动后无法压测 | 默认镜像无 SIPp → 设置 `BASE_IMAGE` 为含 SIPp 的镜像。详见 [troubleshooting#no-sipp](docs/troubleshooting.md#no-sipp) |
+| 快速模式启动按钮灰色 | 缺少名为 `simple-uac` 或 `simple-uas` 的场景 → 上传 [examples/](examples/) 中的 XML。详见 [troubleshooting#quick-mode-disabled](docs/troubleshooting.md#quick-mode-disabled) |
+| `rtp_stream` 报错 | 须使用四段格式：`文件名,循环次数,负载类型,负载格式名`。详见 [troubleshooting#rtp-stream-error](docs/troubleshooting.md#rtp-stream-error) |
+| entrypoint 找不到 | Windows CRLF 换行 → 重新 `docker build`。详见 [troubleshooting#entrypoint-crlf](docs/troubleshooting.md#entrypoint-crlf) |
+| Worker 列表 JSON 解析失败 | 本地开发时 Vite 代理指向 worker 而非编排器。详见 [troubleshooting#orchestrator-json-error](docs/troubleshooting.md#orchestrator-json-error) |
+
+## 合规
 
 - 仅在你**有权测试**的网络与系统上使用压测功能。
-- 场景内容由用户自行上传，请勿在不可信环境中暴露该服务到公网。
-
-## 合规 / 限制
-
-- 只压有权测的网络。
-- 勿把不可信环境暴露公网。
-- UAC 速率=平均 `-r`，非严格周期突发。
-- UAS 高级 CLI 未全暴露；大 trace 占盘 → 清 `scenario_*_*.log`、`wellsipp-*.csv`、`reports/`。
+- 请勿在不可信环境中将该服务暴露到公网。
 
 ## 许可证
 

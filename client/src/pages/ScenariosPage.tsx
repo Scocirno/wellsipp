@@ -21,6 +21,7 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import {
   createScenario,
   csvDownloadUrl,
+  scenarioDownloadUrl,
   deleteCsv,
   deleteScenario,
   deleteScenarioMedia,
@@ -280,11 +281,19 @@ export default function ScenariosPage() {
       {
         title: "操作",
         key: "actions",
-        width: 200,
+        width: 280,
         render: (_, record) => (
           <Space>
             <Button type="link" onClick={() => void openEdit(record)}>
               编辑
+            </Button>
+            <Button
+              type="link"
+              onClick={() => {
+                window.open(scenarioDownloadUrl(record.id), "_blank");
+              }}
+            >
+              下载脚本
             </Button>
             <Popconfirm
               title="确定删除该脚本？"
